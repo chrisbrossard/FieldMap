@@ -1,41 +1,10 @@
 package com.chrisbrossard.fieldmap
 
-/*import android.os.Bundle
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import com.chrisbrossard.fieldmap.ui.theme.FieldMapTheme*/
-
-/*import android.content.Context
-import android.database.sqlite.SQLiteDatabase
-import android.util.Log
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
-import org.json.JSONObject
-import org.maplibre.compose.camera.CameraPosition
-import org.maplibre.compose.expressions.dsl.const
-import org.maplibre.compose.layers.FillLayer
-import org.maplibre.compose.layers.LineLayer
-import org.maplibre.compose.map.MaplibreMap
-import org.maplibre.compose.map.rememberMapState
-import org.maplibre.compose.sources.VectorTileSource
-import org.maplibre.compose.style.BaseStyle
-import org.maplibre.spatialk.geojson.Position
-import java.io.File*/
-
+import android.util.JsonWriter
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,7 +63,6 @@ import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
-import org.maplibre.android.constants.MapLibreConstants
 import org.maplibre.android.style.layers.PropertyFactory.textFont
 
 import org.maplibre.android.location.LocationComponentActivationOptions
@@ -102,45 +70,60 @@ import org.maplibre.android.location.modes.CameraMode
 import org.maplibre.android.location.modes.RenderMode
 import org.maplibre.android.maps.MapLibreMap
 
-import android.graphics.Bitmap
-import android.os.Looper
 import android.view.Gravity
 import android.widget.FrameLayout
-import android.widget.TextView
-import org.maplibre.android.location.engine.LocationEngineCallback
-import org.maplibre.android.location.engine.LocationEngineRequest
-import org.maplibre.android.location.engine.LocationEngineResult
-import java.util.Locale
 
-import org.maplibre.android.geometry.LatLngBounds
-import org.maplibre.android.offline.OfflineManager
-import org.maplibre.android.offline.OfflineRegion
-import org.maplibre.android.offline.OfflineRegionError
-import org.maplibre.android.offline.OfflineRegionStatus
-import org.maplibre.android.offline.OfflineTilePyramidRegionDefinition
 import org.maplibre.geojson.MultiLineString
+
+import com.google.android.material.snackbar.Snackbar
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var mapView: MapView
+
+    val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
+
     private lateinit var downloadButton: Button
 
-    private lateinit var statusHud: TextView
+    private lateinit var locationButton: Button
 
-    // Small RAM cache for decoded Terrarium bitmaps so we don't re-decode PNGs every second
-    private val hudBitmapCache = object : android.util.LruCache<String, Bitmap>(4) {
-        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
-            if (!oldValue.isRecycled) oldValue.recycle()
-        }
-    }
-
-    private val hudLocationCallback = object : LocationEngineCallback<LocationEngineResult> {
-        override fun onSuccess(result: LocationEngineResult?) {
-            val loc = result?.lastLocation ?: return
-            updateHud(loc.latitude, loc.longitude, if (loc.hasAltitude()) loc.altitude else null)
-        }
-
-        override fun onFailure(exception: Exception) {
-            // Ignore transient GPS ticks
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions -> // permissions not reliable
+        val finePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        val coarsePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        if (finePermGranted || coarsePermGranted) {
+            getCurrentLocation()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("Location Permission Required")
+                .setMessage(
+                    "Field Map needs location permission " +
+                            "to show your position on the map."
+                )
+                .setPositiveButton("Retry") { _, _ ->
+                    getCurrentLocation()
+                }
+                .setNegativeButton("Settings") { _, _ ->
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", packageName, null)
+                    )
+                    startActivity(intent)
+                }
+                .show()
         }
     }
 
@@ -148,81 +131,40 @@ class MainActivity : ComponentActivity() {
         LocationServices.getFusedLocationProviderClient(this)
     }
 
-    private val locationPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) {
-            cacheCurrentGpsLocation()
-        } else {
-            downloadButton.isEnabled = true
-            downloadButton.text = "No GPS Perm"
-        }
-    }
+    private val boxSizeKm = 10.0
 
-    private val startupPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        val map = pendingMapForStartup
-        val style = pendingStyleForStartup
-        if (granted && map != null && style != null) {
-            moveCameraToUserGps(map, style)
-        }
-    }
-
-    val openFreeMapUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
-    val offlineStyleJson = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#F5F5F0"}}]}"""
-
-    private lateinit var mapView: MapView
-
-    // Cypress Provincial Park center coordinates
-    private val centerLat = 49.3917
-    private val centerLon = -123.2125
-    private val boxSizeKm = 20.0
     private val zoomLevel = 12
-
-    private var pendingMapForStartup: MapLibreMap? = null
-    private var pendingStyleForStartup: Style? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         MapLibre.getInstance(this)
-
-        val rootLayout = android.widget.FrameLayout(this)
-
         mapView = MapView(this)
         mapView.onCreate(savedInstanceState)
+
+        val rootLayout = FrameLayout(this)
         rootLayout.addView(mapView)
 
-        statusHud = TextView(this).apply {
-            text = "Waiting for GPS..."
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            setPadding(32, 18, 32, 18)
-            setBackgroundColor(Color.parseColor("#CC1E1E1E"))
-        }
+        locationButton = Button(this).apply {
+            text = "⌖"
+            textSize = 48f
+            setBackgroundColor(Color.TRANSPARENT)
 
-        val hudParams = FrameLayout.LayoutParams(
+            setOnClickListener {
+                getCurrentLocation()
+            }
+        }
+        val locButtonParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            setMargins(0, 64, 0, 0)
+            gravity = Gravity.BOTTOM or Gravity.END
+            setMargins(0, 0, 48, 48) //210) // Stacked cleanly above CACHE THIS AREA
         }
-        rootLayout.addView(statusHud, hudParams)
+        rootLayout.addView(locationButton, locButtonParams)
 
         downloadButton = Button(this).apply {
-            text = "Cache Area"
-            setOnClickListener {
-                onCacheCameraAreaClicked()
-            }
-        }
-
-        /*        val downloadButton = android.widget.Button(this).apply {
-            text = "Cache 10×10 km"
+            text = "Download Terrain"
             setOnClickListener {
                 val btn = this
                 mapView.getMapAsync { map ->
@@ -230,15 +172,31 @@ class MainActivity : ComponentActivity() {
                     val currentStyle = map.style ?: return@getMapAsync
 
                     btn.isEnabled = false
-                    btn.text = "Caching..."
+                    btn.text = "Downloading..."
 
                     lifecycleScope.launch {
                         try {
                             val contours = withContext(Dispatchers.IO) {
-                                buildContoursAround(target.latitude, target.longitude)
+                                downloadTerrainAndBuildContours(
+                                    target.latitude,
+                                    target.longitude
+                                )
                             }
-                            addTerrainAndContoursToMap(currentStyle, contours) //target.latitude, target.longitude)
-                            btn.text = "Cached!"
+                            val contourFile = getContourFile(target.latitude, target.longitude)
+                            getSharedPreferences("terrain_prefs", MODE_PRIVATE).edit()
+                                .putString("last_contour_file", contourFile.name)
+                                .putFloat("last_lat", target.latitude.toFloat())
+                                .putFloat("last_lon", target.longitude.toFloat())
+                                .apply()
+
+                            addTerrainAndContoursToMap(
+                                currentStyle,
+                                getContourFile(
+                                    target.latitude,
+                                    target.longitude
+                                )
+                            ) //target.latitude, target.longitude) //contours) //target.latitude, target.longitude)
+                            btn.text = "Downloaded"
                         } catch (e: Exception) {
                             btn.text = "Retry"
                         } finally {
@@ -247,157 +205,605 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }*/
-
-        val params = android.widget.FrameLayout.LayoutParams(
-            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
-            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
-            setMargins(0, 0, 48, 64) // Bottom-right padding
         }
 
-        rootLayout.addView(downloadButton, params)
-
-        val myLocButton = Button(this).apply {
-            text = "⌖"
-            textSize = 18f
-            setOnClickListener {
-                if (ContextCompat.checkSelfPermission(
-                        this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                        if (loc != null) {
-                            mapView.getMapAsync { map ->
-                                map.cameraPosition = CameraPosition.Builder()
-                                    .target(LatLng(loc.latitude, loc.longitude))
-                                    .zoom(12.0)
-                                    .build()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val myLocParams = FrameLayout.LayoutParams(
+        val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, 48, 210) // Stacked cleanly above CACHE THIS AREA
+            setMargins(0, 0, 48, 210) // Bottom-right padding
         }
-        rootLayout.addView(myLocButton, myLocParams)
+
+        rootLayout.addView(downloadButton, params)
 
         setContentView(rootLayout)
 
         mapView.getMapAsync { map ->
-            val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
-            val offlineStyleJson = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#F5F5F0"}}]}"""
-            val hasSavedOfflineArea = getSavedCachedLocation() != null
-
-            val styleBuilder = if (isNetworkAvailable() || hasSavedOfflineArea) {
-                Style.Builder().fromUri(styleUrl)
-            } else {
-                Style.Builder().fromJson(offlineStyleJson)
-            }
-
+            val styleBuilder = Style.Builder().fromUri(styleUrl)
             map.setStyle(styleBuilder) { style ->
-                // 1. Restore saved offline area & contours on reboot (0 network calls)
-                val savedArea = getSavedCachedLocation()
-                if (savedArea != null) {
+                val prefs = getSharedPreferences("terrain_prefs", MODE_PRIVATE)
+                val savedFileName = prefs.getString("last_contour_file", null)
+                val savedFile = savedFileName?.let { File(File(filesDir, "contours"), it) }
+
+                if (savedFile != null && savedFile.exists()) {
+                    val savedLat = prefs.getFloat("last_lat", 0f).toDouble()
+                    val savedLon = prefs.getFloat("last_lon", 0f).toDouble()
+
                     map.cameraPosition = CameraPosition.Builder()
-                        .target(LatLng(savedArea.first, savedArea.second))
-                        .zoom(12.0)
+                        .target(LatLng(savedLat, savedLon))
+                        .zoom(13.0)
                         .build()
 
-                    lifecycleScope.launch {
-                        val contours = withContext(Dispatchers.IO) {
-                            buildContoursAround(savedArea.first, savedArea.second)
-                        }
-                        addTerrainAndContoursToMap(style, contours)
-                    }
+                    addTerrainAndContoursToMap(style, savedFile)
+                } else {
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(0.0, 0.0))
+                        .zoom(1.0)
+                        .build()
                 }
 
-                // 2. Request permission if needed, or center on live GPS (with fresh-fix fallback)
-                centerOnUserLocation(map, style)
+                enableLocationComponent(map, style)
             }
         }
 
-        /*mapView.getMapAsync { map ->
-            //val styleUrl = "https://" + "demotiles.maplibre.org/style.json"
-            val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
-            val hasSavedOfflineArea = getSavedCachedLocation() != null
-            val styleBuilder = if (isNetworkAvailable() || hasSavedOfflineArea) {
-                Style.Builder().fromUri(openFreeMapUrl)
-            } else {
-                Style.Builder().fromJson(offlineStyleJson)
-            }
-            map.setStyle(styleBuilder) { style -> //styleUrl) { style ->
-                enableLocationComponent(map, style)
 
-                if (ContextCompat.checkSelfPermission(
-                        this, Manifest.permission.ACCESS_FINE_LOCATION
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                        if (loc != null) {
-                            map.cameraPosition = CameraPosition.Builder()
-                                .target(LatLng(loc.latitude, loc.longitude))
-                                .zoom(12.0)
-                                .build()
-                        }
-                    }
-                }
-
-                // 2. If we already cached an area before rebooting, reload it straight from disk (0 network calls)
-                val savedArea = getSavedCachedLocation()
-                if (savedArea != null) {
-                    map.cameraPosition = CameraPosition.Builder()
-                        .target(LatLng(savedArea.first, savedArea.second))
-                        .zoom(12.0)
-                        .build()
-
-                    /*lifecycleScope.launch {
-                        val contours = withContext(Dispatchers.IO) {
-                            buildContoursAround(savedArea.first, savedArea.second)
-                        }
-                        addTerrainAndContoursToMap(style, contours)
-                    }*/
-                }
-
-                // 3. Also update camera to live GPS if available
-                if (ContextCompat.checkSelfPermission(
-                        this, Manifest.permission.ACCESS_FINE_LOCATION
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                        if (loc != null) {
-                            map.cameraPosition = CameraPosition.Builder()
-                                .target(LatLng(loc.latitude, loc.longitude))
-                                .zoom(12.0)
-                                .build()
-                        }
-                    }
-                }
-
-                /*map.cameraPosition = CameraPosition.Builder()
-                    .target(LatLng(0.0, 0.0)) //centerLat, centerLon))
-                    .zoom(1.0)//12.0)
-                    .build()*/
-
-/*                lifecycleScope.launch {
-                    val contourGeoJson = withContext(Dispatchers.IO) {
-                        buildContoursAround(centerLat, centerLon)
-                    }
-                    addTerrainAndContoursToMap(style, contourGeoJson)
-                }*/
-            }
-        }*/
     }
 
+    override fun onStart() {
+        super.onStart()
+        mapView.onStart()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mapView.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        mapView.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        mapView.onStop()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        mapView.onLowMemory()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        /*mapView.getMapAsync { map ->
+            map.locationComponent.locationEngine?.removeLocationUpdates(hudLocationCallback)
+        }
+        hudBitmapCache.evictAll()*/
+        mapView.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        mapView.onSaveInstanceState(outState)
+    }
+
+    private fun getCurrentLocation() {
+        val finePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        val coarsePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        if (finePermGranted || coarsePermGranted) {
+            fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                if (loc != null) {
+                    mapView.getMapAsync { map ->
+                        val styleBuilder = Style.Builder().fromUri(styleUrl)
+                        map.setStyle(styleBuilder) { style ->
+                            map.cameraPosition = CameraPosition.Builder()
+                                .target(LatLng(loc.latitude, loc.longitude))
+                                .zoom(12.0)
+                                .build()
+                            enableLocationComponent(map, style)
+                        }
+                    }
+                } else {
+                    val cts = CancellationTokenSource()
+                    fusedLocationClient.getCurrentLocation(
+                        Priority.PRIORITY_HIGH_ACCURACY,
+                        cts.token
+                    )
+                        .addOnSuccessListener { freshLoc ->
+                            if (freshLoc != null) {
+                                mapView.getMapAsync { map ->
+                                    val styleBuilder = Style.Builder().fromUri(styleUrl)
+                                    map.setStyle(styleBuilder) { style ->
+                                        map.cameraPosition = CameraPosition.Builder()
+                                            .target(
+                                                LatLng(
+                                                    freshLoc.latitude,
+                                                    freshLoc.longitude
+                                                )
+                                            )
+                                            .zoom(12.0)
+                                            .build()
+                                        enableLocationComponent(map, style)
+                                    }
+                                }
+                            } else {
+                                Snackbar.make(
+                                    findViewById(android.R.id.content),
+                                    "Unable to obtain location",
+                                    Snackbar.LENGTH_LONG
+                                )
+                                    .setAction("Retry") {
+                                        //getCurrentLocation()
+                                    }
+                                    .show()
+                            }
+                        }
+                        .addOnFailureListener { e ->
+                            Snackbar.make(
+                                findViewById(android.R.id.content),
+                                "Unable to obtain location",
+                                Snackbar.LENGTH_LONG
+                            )
+                                .setAction("Retry") {
+                                    //getCurrentLocation()
+                                }
+                                .show()
+                        }
+                }
+            }
+        } else {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun enableLocationComponent(map: MapLibreMap, style: Style) {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPermission) return
+
+        val locationComponent = map.locationComponent
+        if (!locationComponent.isLocationComponentActivated) {
+            val activationOptions = LocationComponentActivationOptions
+                .builder(this, style)
+                .useDefaultLocationEngine(true)
+                .build()
+            locationComponent.activateLocationComponent(activationOptions)
+        }
+
+        locationComponent.isLocationComponentEnabled = true
+        locationComponent.cameraMode = CameraMode.NONE // Keeps free panning/zooming
+        locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
+
+    }
+
+    private fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
+        // 1. Define a cache file based on coordinates, box size, and zoom level
+        val contourDir = File(filesDir, "contours").apply { mkdirs() }
+        val fileName =
+            "contours_${"%.4f".format(lat)}_${"%.4f".format(lon)}_${boxSizeKm}km_z$zoomLevel.geojson"
+        val contourFile = getContourFile(lat, lon) //File(contourDir, fileName)
+
+        // 2. Return cached contours immediately if they already exist on disk
+        /*if (contourFile.exists()) {
+            return FeatureCollection.fromJson(contourFile.readText())
+        }*/
+        if (contourFile.exists() && contourFile.length() > 100) {
+            return FeatureCollection.fromJson(contourFile.readText())
+        }
+
+        val halfKm = boxSizeKm / 2.0
+        val latDelta = halfKm / 111.32
+        val lonDelta = halfKm / (111.32 * cos(Math.toRadians(lat)))
+
+        val minLat = lat - latDelta
+        val maxLat = lat + latDelta
+        val minLon = lon - lonDelta
+        val maxLon = lon + lonDelta
+
+        val minTileX = lonToTileX(minLon, zoomLevel)
+        val maxTileX = lonToTileX(maxLon, zoomLevel)
+        val minTileY = latToTileY(maxLat, zoomLevel)
+        val maxTileY = latToTileY(minLat, zoomLevel)
+
+        val tileSize = 256
+        val cols = (maxTileX - minTileX + 1) * tileSize
+        val rows = (maxTileY - minTileY + 1) * tileSize
+        val elevationGrid = FloatArray(cols * rows)
+
+        val cacheDir = File(filesDir, "terrarium_tiles/$zoomLevel").apply { mkdirs() }
+
+        for (ty in minTileY..maxTileY) {
+            for (tx in minTileX..maxTileX) {
+                val tileFile = File(cacheDir, "${tx}_${ty}.png")
+                if (!tileFile.exists()) {
+                    val host = "s3.amazonaws.com"
+                    val bucketPath = "elevation-tiles-prod/terrarium"
+                    val tileUrl = "https://$host/$bucketPath/$zoomLevel/$tx/$ty.png"
+                    URL(tileUrl).openStream().use { input ->
+                        FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                    }
+                }
+
+                val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath) ?: continue
+                val pixels = IntArray(tileSize * tileSize)
+                bitmap.getPixels(pixels, 0, tileSize, 0, 0, tileSize, tileSize)
+
+                val gridOffsetX = (tx - minTileX) * tileSize
+                val gridOffsetY = (ty - minTileY) * tileSize
+
+                for (py in 0 until tileSize) {
+                    for (px in 0 until tileSize) {
+                        val pixel = pixels[py * tileSize + px]
+                        val r = Color.red(pixel)
+                        val g = Color.green(pixel)
+                        val b = Color.blue(pixel)
+                        val elevation = (r * 256f + g + b / 256f) - 32768f
+
+                        val gx = gridOffsetX + px
+                        val gy = gridOffsetY + py
+                        elevationGrid[gy * cols + gx] = elevation
+                    }
+                }
+            }
+        }
+
+        //val featureCollection: FeatureCollection = buildContoursFromGrid(elevationGrid, cols, rows)
+
+        runOnUiThread {
+            downloadButton.text = "Building contours..."
+        }
+        val contours = generateContourFeatures(
+            grid = elevationGrid,
+            cols = cols,
+            rows = rows,
+            minTileX = minTileX,
+            minTileY = minTileY,
+            zoom = zoomLevel,
+            intervalMeters = 20f,
+            majorIntervalMeters = 100f
+        )
+
+        if (contours.features()?.isNotEmpty() == true) {
+            //contourFile.writeText(contours.toJson())
+            writeContoursToFile(contours, contourFile)
+        }
+
+        // 3. Serialize the FeatureCollection to GeoJSON and save it to the file
+        contourFile.writeText(contours.toJson()) //featureCollection.toJson())
+
+        return contours //featureCollection
+    }
+
+    private fun generateContourFeatures(
+        grid: FloatArray,
+        cols: Int,
+        rows: Int,
+        minTileX: Int,
+        minTileY: Int,
+        zoom: Int,
+        intervalMeters: Float,
+        majorIntervalMeters: Float
+    ): FeatureCollection {
+        val features = mutableListOf<Feature>()
+        val minEle = grid.minOrNull() ?: 0f
+        val maxEle = grid.maxOrNull() ?: 2000f
+        val relief = maxEle - minEle
+
+        // Use 50m contours in steep alpine terrain (>1000m relief), 20m in gentler terrain
+        val effectiveInterval = if (relief > 1000f) 50f else intervalMeters
+        val effectiveMajor = if (relief > 1000f) 250f else majorIntervalMeters
+
+        val startLevel = ceil(minEle / effectiveInterval) * effectiveInterval
+        val endLevel = floor(maxEle / effectiveInterval) * effectiveInterval
+
+        val step = 2
+
+        //val startLevel = ceil(minEle / intervalMeters) * intervalMeters
+        //val endLevel = floor(maxEle / intervalMeters) * intervalMeters
+
+        var level = startLevel
+        while (level <= endLevel) {
+            //val isMajor = (level % majorIntervalMeters == 0f)
+            val isMajor = (level % effectiveMajor == 0f)
+            val levelLines = mutableListOf<LineString>()
+
+            for (y in 0 until rows - step step step) {
+                for (x in 0 until cols - step step step) {
+                    val v0 = grid[y * cols + x]
+                    val v1 = grid[y * cols + (x + step)]
+                    val v2 = grid[(y + step) * cols + (x + step)]
+                    val v3 = grid[(y + step) * cols + x]
+
+                    var caseIndex = 0
+                    if (v0 >= level) caseIndex = caseIndex or 1
+                    if (v1 >= level) caseIndex = caseIndex or 2
+                    if (v2 >= level) caseIndex = caseIndex or 4
+                    if (v3 >= level) caseIndex = caseIndex or 8
+
+                    if (caseIndex == 0 || caseIndex == 15) continue
+
+                    fun interp(valA: Float, valB: Float): Float =
+                        if (abs(valB - valA) < 1e-5f) 0.5f else (level - valA) / (valB - valA)
+
+                    val top = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + interp(v0, v1) * step, zoom),
+                        pixelYToLat(minTileY * 256.0 + y, zoom)
+                    )
+                    val right = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + step, zoom),
+                        pixelYToLat(minTileY * 256.0 + y + interp(v1, v2) * step, zoom)
+                    )
+                    val bottom = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + interp(v3, v2) * step, zoom),
+                        pixelYToLat(minTileY * 256.0 + y + step, zoom)
+                    )
+                    val left = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x, zoom),
+                        pixelYToLat(minTileY * 256.0 + y + interp(v0, v3) * step, zoom)
+                    )
+                    /*for (y in 0 until rows - 1) {
+                for (x in 0 until cols - 1) {
+                    val v0 = grid[y * cols + x]
+                    val v1 = grid[y * cols + (x + 1)]
+                    val v2 = grid[(y + 1) * cols + (x + 1)]
+                    val v3 = grid[(y + 1) * cols + x]
+
+                    var caseIndex = 0
+                    if (v0 >= level) caseIndex = caseIndex or 1
+                    if (v1 >= level) caseIndex = caseIndex or 2
+                    if (v2 >= level) caseIndex = caseIndex or 4
+                    if (v3 >= level) caseIndex = caseIndex or 8
+
+                    if (caseIndex == 0 || caseIndex == 15) continue
+
+                    fun interp(valA: Float, valB: Float): Float =
+                        if (abs(valB - valA) < 1e-5f) 0.5f else (level - valA) / (valB - valA)
+
+                    val top = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + interp(v0, v1), zoom),
+                        pixelYToLat(minTileY * 256.0 + y, zoom)
+                    )
+                    val right = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + 1, zoom),
+                        pixelYToLat(minTileY * 256.0 + y + interp(v1, v2), zoom)
+                    )
+                    val bottom = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x + interp(v3, v2), zoom),
+                        pixelYToLat(minTileY * 256.0 + y + 1, zoom)
+                    )
+                    val left = Point.fromLngLat(
+                        pixelXToLon(minTileX * 256.0 + x, zoom),
+                        pixelYToLat(minTileY * 256.0 + y + interp(v0, v3), zoom)
+                    )*/
+
+                    val segments = when (caseIndex) {
+                        1, 14 -> listOf(left to top)
+                        2, 13 -> listOf(top to right)
+                        3, 12 -> listOf(left to right)
+                        4, 11 -> listOf(right to bottom)
+                        5 -> listOf(left to top, right to bottom)
+                        6, 9 -> listOf(top to bottom)
+                        7, 8 -> listOf(left to bottom)
+                        10 -> listOf(top to right, left to bottom)
+                        else -> emptyList()
+                    }
+
+                    for ((p1, p2) in segments) {
+                        levelLines.add(LineString.fromLngLats(listOf(p1, p2)))
+
+                        /*val line = LineString.fromLngLats(listOf(p1, p2))
+                        val feature = Feature.fromGeometry(line)
+                        feature.addNumberProperty("ele", level.toInt())
+                        feature.addBooleanProperty("is_major", isMajor)
+                        features.add(feature)*/
+                    }
+                }
+            }
+            if (levelLines.isNotEmpty()) {
+                val feature = Feature.fromGeometry(MultiLineString.fromLineStrings(levelLines))
+                feature.addNumberProperty("ele", level.toInt())
+                feature.addBooleanProperty("is_major", isMajor)
+                features.add(feature)
+            }
+            level += effectiveInterval
+            //level += intervalMeters
+        }
+        return FeatureCollection.fromFeatures(features)
+    }
+
+    private fun addTerrainAndContoursToMap(style: Style, contourFile: File) {
+        val localTileTemplate = "file://${filesDir.absolutePath}/terrarium_tiles/{z}/{x}_{y}.png"
+
+        val demTileSet = TileSet("2.1.0", localTileTemplate).apply {
+            encoding = "terrarium"
+            minZoom = zoomLevel.toFloat()
+            maxZoom = zoomLevel.toFloat()
+        }
+
+        style.removeLayer("contour-labels-layer")
+        style.removeLayer("contour-lines-layer")
+        style.removeLayer("cypress-hillshade")
+        style.removeSource("cypress-contours")
+        style.removeSource("terrarium-dem")
+
+        style.addSource(RasterDemSource("terrarium-dem", demTileSet, 256))
+        style.addLayer(
+            HillshadeLayer("cypress-hillshade", "terrarium-dem").withProperties(
+                hillshadeExaggeration(0.4f)
+            )
+        )
+
+        if (contourFile.exists()) {
+            val loadedContours = FeatureCollection.fromJson(contourFile.readText())
+            style.addSource(GeoJsonSource("cypress-contours", loadedContours))
+
+            style.addLayer(
+                LineLayer("contour-lines-layer", "cypress-contours").withProperties(
+                    lineColor(
+                        switchCase(
+                            get("is_major"),
+                            color(Color.parseColor("#5D4037")),
+                            color(Color.parseColor("#8D6E63"))
+                        )
+                    ),
+                    lineWidth(
+                        switchCase(
+                            get("is_major"),
+                            literal(1.8f),
+                            literal(0.8f)
+                        )
+                    ),
+                    lineOpacity(0.85f)
+                )
+            )
+
+            if (isNetworkAvailable()) {
+                style.addLayer(
+                    SymbolLayer("contour-labels-layer", "cypress-contours")
+                        .withFilter(eq(get("is_major"), literal(true)))
+                        .withProperties(
+                            symbolPlacement("line"),
+                            textField(concat(toString(get("ele")), literal("m"))),
+                            textSize(10f),
+                            textFont(arrayOf("Noto Sans Regular")),
+                            textColor(Color.parseColor("#3E2723")),
+                            textHaloColor(Color.WHITE),
+                            textHaloWidth(1.5f)
+                        )
+                )
+            }
+        }
+    }
+
+    private fun lonToTileX(lon: Double, zoom: Int): Int =
+        floor((lon + 180.0) / 360.0 * (1 shl zoom)).toInt()
+
+    private fun latToTileY(lat: Double, zoom: Int): Int {
+        val rad = Math.toRadians(lat)
+        return floor((1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * (1 shl zoom)).toInt()
+    }
+
+    private fun pixelXToLon(pixelX: Double, zoom: Int): Double =
+        (pixelX / (256.0 * (1 shl zoom))) * 360.0 - 180.0
+
+    private fun pixelYToLat(pixelY: Double, zoom: Int): Double {
+        val n = PI - 2.0 * PI * pixelY / (256.0 * (1 shl zoom))
+        return Math.toDegrees(atan(sinh(n)))
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun getContourFile(lat: Double, lon: Double): File {
+        val contourDir = File(filesDir, "contours").apply { mkdirs() }
+        val fileName =
+            "contours_${"%.4f".format(lat)}_${"%.4f".format(lon)}_${boxSizeKm}km_z$zoomLevel.geojson"
+        return File(contourDir, fileName)
+    }
+
+    private fun writeContoursToFile(contours: FeatureCollection, file: File) {
+        JsonWriter(file.bufferedWriter()).use { writer ->
+            writer.beginObject()
+            writer.name("type").value("FeatureCollection")
+            writer.name("features")
+            writer.beginArray()
+
+            for (feature in contours.features().orEmpty()) {
+                val multiLine = feature.geometry() as? MultiLineString ?: continue
+                writer.beginObject()
+                writer.name("type").value("Feature")
+
+                writer.name("properties")
+                writer.beginObject()
+                writer.name("ele").value(feature.getNumberProperty("ele")?.toInt() ?: 0)
+                writer.name("is_major").value(feature.getBooleanProperty("is_major") ?: false)
+                writer.endObject()
+
+                writer.name("geometry")
+                writer.beginObject()
+                writer.name("type").value("MultiLineString")
+                writer.name("coordinates")
+                writer.beginArray()
+                for (line in multiLine.coordinates()) {
+                    writer.beginArray()
+                    for (pt in line) {
+                        writer.beginArray()
+                        // Rounding to 6 decimals (~11cm) halves string formatting work & file size
+                        writer.value(Math.round(pt.longitude() * 1_000_000.0) / 1_000_000.0)
+                        writer.value(Math.round(pt.latitude() * 1_000_000.0) / 1_000_000.0)
+                        writer.endArray()
+                    }
+                    writer.endArray()
+                }
+                writer.endArray()
+                writer.endObject()
+
+                writer.endObject()
+            }
+
+            writer.endArray()
+            writer.endObject()
+        }
+    }
+}
+
+/*  @SuppressLint("MissingPermission")
+    private fun enableLocationComponent(map: MapLibreMap, style: Style) {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPermission) return
+
+        val locationComponent = map.locationComponent
+        if (!locationComponent.isLocationComponentActivated) {
+            val activationOptions = LocationComponentActivationOptions
+                .builder(this, style)
+                .useDefaultLocationEngine(true)
+                .build()
+            locationComponent.activateLocationComponent(activationOptions)
+        }
+
+        locationComponent.isLocationComponentEnabled = true
+        locationComponent.cameraMode = CameraMode.NONE // Keeps free panning/zooming
+        locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
+
+        val request = LocationEngineRequest.Builder(2000L)
+            .setPriority(LocationEngineRequest.PRIORITY_HIGH_ACCURACY)
+            .setMaxWaitTime(4000L)
+            .build()
+        locationComponent.locationEngine?.requestLocationUpdates(request, hudLocationCallback, Looper.getMainLooper())
+    }
+
+
     private fun centerOnUserLocation(map: MapLibreMap, style: Style) {
+
         val hasFine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -417,7 +823,7 @@ class MainActivity : ComponentActivity() {
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION
                 )
-            )
+           )
         }
     }
 
@@ -430,7 +836,7 @@ class MainActivity : ComponentActivity() {
                 updateHud(loc.latitude, loc.longitude, if (loc.hasAltitude()) loc.altitude else null)
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(loc.latitude, loc.longitude))
-                    .zoom(12.0)
+    f                .zoom(12.0)
                     .build()
             } else {
                 // Force hardware GNSS satellite fix (works in Airplane Mode and indoors near windows)
@@ -646,19 +1052,29 @@ class MainActivity : ComponentActivity() {
 
     private fun saveLastCachedLocation(lat: Double, lon: Double) {
         getSharedPreferences("fieldmap_prefs", MODE_PRIVATE).edit()
+            .putLong("cached_lat_bits", lat.toRawBits())
+            .putLong("cached_lon_bits", lon.toRawBits())
+            .apply()
+    /*getSharedPreferences("fieldmap_prefs", MODE_PRIVATE).edit()
             .putFloat("cached_lat", lat.toFloat())
             .putFloat("cached_lon", lon.toFloat())
-            .apply()
+            .apply()*/
     }
 
     private fun getSavedCachedLocation(): Pair<Double, Double>? {
         val prefs = getSharedPreferences("fieldmap_prefs", MODE_PRIVATE)
-        if (!prefs.contains("cached_lat")) return null
+        if (!prefs.contains("cached_lat_bits")) return null
+        return Pair(
+            Double.fromBits(prefs.getLong("cached_lat_bits", 0L)),
+            Double.fromBits(prefs.getLong("cached_lon_bits", 0L))
+        )
+        /*if (!prefs.contains("cached_lat")) return null
         return Pair(
             prefs.getFloat("cached_lat", 0f).toDouble(),
             prefs.getFloat("cached_lon", 0f).toDouble()
-        )
+        )*/
     }
+
     private fun downloadAndMoveTo(lat: Double, lon: Double) {
         downloadButton.text = "Caching..."
         mapView.getMapAsync { map ->
@@ -671,7 +1087,9 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch {
                 try {
                     val contours = withContext(Dispatchers.IO) {
-                        buildContoursAround(lat, lon)
+                        val generated = buildContoursAround(lat, lon)
+                        File(filesDir, "saved_contours.geojson").writeText(generated.toJson())
+                        generated
                     }
                     saveLastCachedLocation(lat, lon)
                     addTerrainAndContoursToMap(currentStyle, contours)
@@ -959,8 +1377,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    
-
     private fun lonToTileX(lon: Double, zoom: Int): Int =
         floor((lon + 180.0) / 360.0 * (1 shl zoom)).toInt()
 
@@ -976,32 +1392,7 @@ class MainActivity : ComponentActivity() {
         val n = PI - 2.0 * PI * pixelY / (256.0 * (1 shl zoom))
         return Math.toDegrees(atan(sinh(n)))
     }
-
-    override fun onStart() { super.onStart(); mapView.onStart() }
-    override fun onResume() { super.onResume(); mapView.onResume() }
-    override fun onPause() { super.onPause(); mapView.onPause() }
-    override fun onStop() { super.onStop(); mapView.onStop() }
-    override fun onLowMemory() { super.onLowMemory(); mapView.onLowMemory() }
-    override fun onDestroy() {
-        super.onDestroy()
-        mapView.onDestroy()
-        mapView.getMapAsync { map ->
-            map.locationComponent.locationEngine?.removeLocationUpdates(hudLocationCallback)
-        }
-        hudBitmapCache.evictAll()
-    }
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        mapView.onSaveInstanceState(outState)
-    }
-}
-
-@Composable
-fun Greeting(name: String, modifier: Modifier) {
-
-}
-
-
+*/
 
 /*@Composable
 fun CypressParkOfflineMap(
@@ -1111,5 +1502,499 @@ private fun readAllVectorLayerIds(mbtilesPath: String): List<String> {
     } catch (e: Exception) {
         Log.e("CypressParkMap", "Failed to read MBTiles metadata", e)
         emptyList()
+    }
+}*/
+
+/*
+    //private lateinit var downloadButton: Button
+
+    //private lateinit var statusHud: TextView
+
+    // Small RAM cache for decoded Terrarium bitmaps so we don't re-decode PNGs every second
+    private val hudBitmapCache = object : android.util.LruCache<String, Bitmap>(4) {
+        override fun entryRemoved(evicted: Boolean, key: String, oldValue: Bitmap, newValue: Bitmap?) {
+            if (!oldValue.isRecycled) oldValue.recycle()
+        }
+    }
+
+    private val hudLocationCallback = object : LocationEngineCallback<LocationEngineResult> {
+        override fun onSuccess(result: LocationEngineResult?) {
+            val loc = result?.lastLocation ?: return
+            updateHud(loc.latitude, loc.longitude, if (loc.hasAltitude()) loc.altitude else null)
+        }
+
+        override fun onFailure(exception: Exception) {
+            // Ignore transient GPS ticks
+        }
+    }
+
+    private val fusedLocationClient by lazy {
+        LocationServices.getFusedLocationProviderClient(this)
+    }
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            cacheCurrentGpsLocation()
+        } else {
+            downloadButton.isEnabled = true
+            downloadButton.text = "No GPS Perm"
+        }
+    }
+
+    private val startupPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        val map = pendingMapForStartup
+        val style = pendingStyleForStartup
+        if (granted && map != null && style != null) {
+            moveCameraToUserGps(map, style)
+        }
+    }
+
+    val openFreeMapUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
+    val offlineStyleJson = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#F5F5F0"}}]}"""
+
+
+    // Cypress Provincial Park center coordinates
+    private val centerLat = 49.3917
+    private val centerLon = -123.2125
+    private val boxSizeKm = 10.0
+    private val zoomLevel = 12
+
+    private var pendingMapForStartup: MapLibreMap? = null
+    private var pendingStyleForStartup: Style? = null*/
+
+/*mapView.getMapAsync { map ->
+    val styleBuilder = Style.Builder().fromUri(styleUrl)
+    map.setStyle(styleBuilder) { style ->
+        map.cameraPosition = CameraPosition.Builder()
+            .target(LatLng(0.0, 0.0))
+            .zoom(1.0)
+            .build()
+        enableLocationComponent(map, style)
+    }
+}*/
+
+/*        statusHud = TextView(this).apply {
+            text = "Waiting for GPS..."
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(32, 18, 32, 18)
+            setBackgroundColor(Color.parseColor("#CC1E1E1E"))
+        }
+
+        val hudParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            setMargins(0, 64, 0, 0)
+        }
+        rootLayout.addView(statusHud, hudParams)
+
+        downloadButton = Button(this).apply {
+            text = "Cache Area"
+            setOnClickListener {
+                onCacheCameraAreaClicked()
+            }
+        }
+
+        val downloadButton = android.widget.Button(this).apply {
+            text = "Cache 10×10 km"
+            setOnClickListener {
+                val btn = this
+                mapView.getMapAsync { map ->
+                    val target = map.cameraPosition.target ?: return@getMapAsync
+                    val currentStyle = map.style ?: return@getMapAsync
+
+                    btn.isEnabled = false
+                    btn.text = "Caching..."
+
+                    lifecycleScope.launch {
+                        try {
+                            val contours = withContext(Dispatchers.IO) {
+                                buildContoursAround(target.latitude, target.longitude)
+                            }
+                            addTerrainAndContoursToMap(currentStyle, contours) //target.latitude, target.longitude)
+                            btn.text = "Cached!"
+                        } catch (e: Exception) {
+                            btn.text = "Retry"
+                        } finally {
+                            btn.isEnabled = true
+                        }
+                    }
+                }
+            }
+        }
+
+        val params = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = android.view.Gravity.BOTTOM or android.view.Gravity.END
+            setMargins(0, 0, 48, 64) // Bottom-right padding
+        }
+
+        rootLayout.addView(downloadButton, params)
+
+        val myLocButton = Button(this).apply {
+            text = "⌖"
+            textSize = 18f
+            setOnClickListener {
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                        if (loc != null) {
+                            mapView.getMapAsync { map ->
+                                map.cameraPosition = CameraPosition.Builder()
+                                    .target(LatLng(loc.latitude, loc.longitude))
+                                    .zoom(12.0)
+                                    .build()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val myLocParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            setMargins(0, 0, 48, 210) // Stacked cleanly above CACHE THIS AREA
+        }
+        rootLayout.addView(myLocButton, myLocParams)
+
+        setContentView(rootLayout)
+
+        mapView.getMapAsync { map ->
+            val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
+            val offlineStyleJson = """{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#F5F5F0"}}]}"""
+            val hasSavedOfflineArea = getSavedCachedLocation() != null
+
+            val styleBuilder = if (isNetworkAvailable() || hasSavedOfflineArea) {
+                Style.Builder().fromUri(styleUrl)
+            } else {
+                Style.Builder().fromJson(offlineStyleJson)
+            }
+
+            map.setStyle(styleBuilder) { style ->
+                // 1. Restore saved offline area & contours on reboot (0 network calls)
+                val savedArea = getSavedCachedLocation()
+                if (savedArea != null) {
+                    enableLocationComponent(map, style)
+                } else {
+                    centerOnUserLocation(map, style)
+                }
+                if (savedArea != null) {
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(savedArea.first, savedArea.second))
+                        .zoom(12.0)
+                        .build()
+
+                    lifecycleScope.launch {
+                        val contours = withContext(Dispatchers.IO) {
+                            buildContoursAround(savedArea.first, savedArea.second)
+                        }
+                        addTerrainAndContoursToMap(style, contours)
+                    }
+                }
+
+                // 2. Request permission if needed, or center on live GPS (with fresh-fix fallback)
+                centerOnUserLocation(map, style)
+            }
+        }
+
+        mapView.getMapAsync { map ->
+            //val styleUrl = "https://" + "demotiles.maplibre.org/style.json"
+            val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
+            val hasSavedOfflineArea = getSavedCachedLocation() != null
+            val styleBuilder = if (isNetworkAvailable() || hasSavedOfflineArea) {
+                Style.Builder().fromUri(openFreeMapUrl)
+            } else {
+                Style.Builder().fromJson(offlineStyleJson)
+            }
+            map.setStyle(styleBuilder) { style -> //styleUrl) { style ->
+                enableLocationComponent(map, style)
+
+                if (ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                        if (loc != null) {
+                            map.cameraPosition = CameraPosition.Builder()
+                                .target(LatLng(loc.latitude, loc.longitude))
+                                .zoom(12.0)
+                                .build()
+                        }
+                    }
+                }
+
+                // 2. If we already cached an area before rebooting, reload it straight from disk (0 network calls)
+                val savedArea = getSavedCachedLocation()
+                if (savedArea != null) {
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(savedArea.first, savedArea.second))
+                        .zoom(12.0)
+                        .build()
+
+                    /*lifecycleScope.launch {
+                        val contours = withContext(Dispatchers.IO) {
+                            buildContoursAround(savedArea.first, savedArea.second)
+                        }
+                        addTerrainAndContoursToMap(style, contours)
+                    }*/
+                }
+
+                // 3. Also update camera to live GPS if available
+                if (ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                        if (loc != null) {
+                            map.cameraPosition = CameraPosition.Builder()
+                                .target(LatLng(loc.latitude, loc.longitude))
+                                .zoom(12.0)
+                                .build()
+                        }
+                    }
+                }
+
+                /*map.cameraPosition = CameraPosition.Builder()
+                    .target(LatLng(0.0, 0.0)) //centerLat, centerLon))
+                    .zoom(1.0)//12.0)
+                    .build()*/
+
+                lifecycleScope.launch {
+                    val contourGeoJson = withContext(Dispatchers.IO) {
+                        buildContoursAround(centerLat, centerLon)
+                    }
+                    addTerrainAndContoursToMap(style, contourGeoJson)
+                }
+            }
+        }*/
+
+/*private fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
+    val halfKm = boxSizeKm / 2.0
+    val latDelta = halfKm / 111.32
+    val lonDelta = halfKm / (111.32 * cos(Math.toRadians(lat))) //centerLat)))
+
+    val minLat = lat - latDelta //centerLat - latDelta
+    val maxLat = lat + latDelta //centerLat + latDelta
+    val minLon = lon - lonDelta //centerLon - lonDelta
+    val maxLon = lon + lonDelta //centerLon + lonDelta
+
+    val minTileX = lonToTileX(minLon, zoomLevel)
+    val maxTileX = lonToTileX(maxLon, zoomLevel)
+    val minTileY = latToTileY(maxLat, zoomLevel)
+    val maxTileY = latToTileY(minLat, zoomLevel)
+
+    val tileSize = 256
+    val cols = (maxTileX - minTileX + 1) * tileSize
+    val rows = (maxTileY - minTileY + 1) * tileSize
+    val elevationGrid = FloatArray(cols * rows)
+
+    val cacheDir = File(filesDir, "terrarium_tiles/$zoomLevel").apply { mkdirs() }
+
+    for (ty in minTileY..maxTileY) {
+        for (tx in minTileX..maxTileX) {
+            val tileFile = File(cacheDir, "${tx}_${ty}.png")
+            if (!tileFile.exists()) {
+                val host = "s3.amazonaws.com"
+                val bucketPath = "elevation-tiles-prod/terrarium"
+                val tileUrl = "https://$host/$bucketPath/$zoomLevel/$tx/$ty.png"
+                URL(tileUrl).openStream().use { input ->
+                    FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                }
+            }
+
+            val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath) ?: continue
+            val pixels = IntArray(tileSize * tileSize)
+            bitmap.getPixels(pixels, 0, tileSize, 0, 0, tileSize, tileSize)
+
+            val gridOffsetX = (tx - minTileX) * tileSize
+            val gridOffsetY = (ty - minTileY) * tileSize
+
+            for (py in 0 until tileSize) {
+                for (px in 0 until tileSize) {
+                    val pixel = pixels[py * tileSize + px]
+                    val r = Color.red(pixel)
+                    val g = Color.green(pixel)
+                    val b = Color.blue(pixel)
+                    val elevation = (r * 256f + g + b / 256f) - 32768f
+
+                    val gx = gridOffsetX + px
+                    val gy = gridOffsetY + py
+                    elevationGrid[gy * cols + gx] = elevation
+                }
+            }
+            bitmap.recycle()
+        }
+    }
+
+    return generateContourFeatures(
+        grid = elevationGrid,
+        cols = cols,
+        rows = rows,
+        minTileX = minTileX,
+        minTileY = minTileY,
+        zoom = zoomLevel,
+        intervalMeters = 50f,
+        majorIntervalMeters = 250f
+    )
+}*/
+
+/*private fun addTerrainAndContoursToMap(style: Style, lat: Double, lon: Double) {
+    val localTileTemplate = "file://${filesDir.absolutePath}/terrarium_tiles/{z}/{x}_{y}.png"
+
+    val demTileSet = TileSet("2.1.0", localTileTemplate).apply {
+        encoding = "terrarium"
+        minZoom = zoomLevel.toFloat()
+        maxZoom = zoomLevel.toFloat()
+    }
+
+    style.removeLayer("contour-labels-layer")
+    style.removeLayer("contour-lines-layer")
+    style.removeLayer("cypress-hillshade")
+    style.removeSource("cypress-contours")
+    style.removeSource("terrarium-dem")
+
+    style.addSource(RasterDemSource("terrarium-dem", demTileSet, 256))
+    style.addLayer(
+        HillshadeLayer("cypress-hillshade", "terrarium-dem").withProperties(
+            hillshadeExaggeration(0.4f)
+        )
+    )
+
+    // 1. Locate the saved GeoJSON file matching the coordinates and settings
+    val contourDir = File(filesDir, "contours")
+    val fileName = "contours_${"%.4f".format(lat)}_${"%.4f".format(lon)}_${boxSizeKm}km_z$zoomLevel.geojson"
+    val contourFile = getContourFile(lat, lon) //File(contourDir, fileName)
+
+    // 2. Load the GeoJsonSource directly from the file URI if it exists
+    if (contourFile.exists()) {
+        //style.addSource(GeoJsonSource("cypress-contours", contourFile.toURI()))
+
+        val geoJsonText = contourFile.readText()
+        android.util.Log.d("Contours", "Loading ${contourFile.name} (${geoJsonText.length} chars)")
+
+        val source = GeoJsonSource("cypress-contours")
+        source.setGeoJson(geoJsonText)
+        style.addSource(source)
+
+        style.addLayer(
+            LineLayer("contour-lines-layer", "cypress-contours").withProperties(
+                lineColor(
+                    switchCase(
+                        get("is_major"),
+                        color(Color.parseColor("#5D4037")),
+                        color(Color.parseColor("#8D6E63"))
+                    )
+                ),
+                lineWidth(
+                    switchCase(
+                        get("is_major"),
+                        literal(1.8f),
+                        literal(0.8f)
+                    )
+                ),
+                lineOpacity(0.85f)
+            )
+        )
+
+        if (isNetworkAvailable()) {
+            style.addLayer(
+                SymbolLayer("contour-labels-layer", "cypress-contours")
+                    .withFilter(eq(get("is_major"), literal(true)))
+                    .withProperties(
+                        symbolPlacement("line"),
+                        textField(concat(toString(get("ele")), literal("m"))),
+                        textSize(10f),
+                        textFont(arrayOf("Noto Sans Regular")),
+                        textColor(Color.parseColor("#3E2723")),
+                        textHaloColor(Color.WHITE),
+                        textHaloWidth(1.5f)
+                    )
+            )
+        }
+    } else {
+        android.util.Log.e("Contours", "File missing: ${contourFile.absolutePath}")
+    }
+}*/
+
+/*private fun addTerrainAndContoursToMap(style: Style, contours: FeatureCollection) {
+    val host = "s3.amazonaws.com"
+    val bucketPath = "elevation-tiles-prod/terrarium"
+    /*val demUrl = "https://$host/$bucketPath/{z}/{x}/{y}.png"
+    val demTileSet = TileSet("2.1.0", demUrl).apply {
+        encoding = "terrarium"
+        maxZoom = 15f
+    }*/
+    val localTileTemplate = "file://${filesDir.absolutePath}/terrarium_tiles/{z}/{x}_{y}.png"
+
+    val demTileSet = TileSet("2.1.0", localTileTemplate).apply {
+        encoding = "terrarium"
+        minZoom = zoomLevel.toFloat()
+        maxZoom = zoomLevel.toFloat()
+    }
+    style.removeLayer("contour-labels-layer")
+    style.removeLayer("contour-lines-layer")
+    style.removeLayer("cypress-hillshade")
+    style.removeSource("cypress-contours")
+    style.removeSource("terrarium-dem")
+    style.addSource(RasterDemSource("terrarium-dem", demTileSet, 256))
+    style.addLayer(
+        HillshadeLayer("cypress-hillshade", "terrarium-dem").withProperties(
+            hillshadeExaggeration(0.4f)
+        )
+    )
+
+    style.addSource(GeoJsonSource("cypress-contours", contours))
+
+    style.addLayer(
+        LineLayer("contour-lines-layer", "cypress-contours").withProperties(
+            lineColor(
+                switchCase(
+                    get("is_major"),
+                    color(Color.parseColor("#5D4037")),
+                    color(Color.parseColor("#8D6E63"))
+                )
+            ),
+            lineWidth(
+                switchCase(
+                    get("is_major"),
+                    literal(1.8f),
+                    literal(0.8f)
+                )
+            ),
+            lineOpacity(0.85f)
+        )
+    )
+
+    if (isNetworkAvailable()) {
+        style.addLayer(
+            SymbolLayer("contour-labels-layer", "cypress-contours")
+                .withFilter(eq(get("is_major"), literal(true)))
+                .withProperties(
+                    symbolPlacement("line"),
+                    textField(concat(toString(get("ele")), literal("m"))),
+                    textSize(10f),
+                    textFont(arrayOf("Noto Sans Regular")),
+                    textColor(Color.parseColor("#3E2723")),
+                    textHaloColor(Color.WHITE),
+                    textHaloWidth(1.5f)
+                )
+        )
     }
 }*/

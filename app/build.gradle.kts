@@ -54,6 +54,7 @@ dependencies {
 
     //implementation(libs.maplibre.compose)
     //runtimeOnly(libs.maplibre.compose.runtime.vulkan.android)
+    implementation(libs.material)
 
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
