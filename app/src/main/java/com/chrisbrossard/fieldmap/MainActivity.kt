@@ -80,19 +80,50 @@ import org.maplibre.geojson.MultiLineString
 
 import com.google.android.material.snackbar.Snackbar
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.View
 import android.widget.TextView
 import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
+import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.plugins.scalebar.ScaleBarOptions
 import org.maplibre.android.plugins.scalebar.ScaleBarPlugin
 import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
+import androidx.core.graphics.createBitmap
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), SensorEventListener {
+
+    val rotationMatrix = FloatArray(9)
+    val inclinationMatrix = FloatArray(9)
+    val orientation = FloatArray(3)
+    val gravity = FloatArray(3)
+    val geomagnetic = FloatArray(3)
+
+    private lateinit var mapLibreMap: MapLibreMap
+
+    private lateinit var sensorManager: SensorManager
+    private lateinit var accelerometer: Sensor
+    private lateinit var magnetometer: Sensor
+
+    private var compassMode = false
+
+    private val accelXHistory = ArrayDeque<Float>()
+    private val accelYHistory = ArrayDeque<Float>()
+    private val accelZHistory = ArrayDeque<Float>()
+
+    private val magnetXHistory = ArrayDeque<Float>()
+    private val magnetYHistory = ArrayDeque<Float>()
+    private val magnetZHistory = ArrayDeque<Float>()
+
+    private val HISTORY_SIZE = 20
 
     private val waypointFeatures = mutableListOf<Feature>()
     private var selectedWaypoint: Feature? = null
@@ -121,7 +152,7 @@ class MainActivity : ComponentActivity() {
         ) ==
                 PackageManager.PERMISSION_GRANTED
         if (finePermGranted || coarsePermGranted) {
-            getCurrentLocation()
+            moveToCurrentLocation()
         } else {
             AlertDialog.Builder(this)
                 .setTitle("Location Permission Required")
@@ -130,7 +161,7 @@ class MainActivity : ComponentActivity() {
                             "to show your position on the map."
                 )
                 .setPositiveButton("Retry") { _, _ ->
-                    getCurrentLocation()
+                    moveToCurrentLocation()
                 }
                 .setNegativeButton("Settings") { _, _ ->
                     val intent = Intent(
@@ -154,6 +185,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+
+        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)!!
+        magnetometer = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)!!
+
         MapLibre.getInstance(this)
         mapView = MapView(this)
         mapView.onCreate(savedInstanceState)
@@ -161,13 +197,52 @@ class MainActivity : ComponentActivity() {
         val rootLayout = FrameLayout(this)
         rootLayout.addView(mapView)
 
+        val compassButton = Button(this).apply {
+            text = getString(R.string.compass)
+            setOnClickListener {
+                compassMode = !compassMode
+                if (compassMode) {
+                    sensorManager.registerListener(
+                        this@MainActivity,
+                        accelerometer,
+                        SensorManager.SENSOR_DELAY_UI
+                    )
+                    sensorManager.registerListener(
+                        this@MainActivity,
+                        magnetometer,
+                        SensorManager.SENSOR_DELAY_UI
+                    )
+                } else {
+                    sensorManager.unregisterListener(this@MainActivity)
+                    val position = CameraPosition.Builder(mapLibreMap.cameraPosition)
+                        .bearing(0.0)
+                        .build()
+
+                    mapLibreMap.animateCamera(
+                        CameraUpdateFactory.newCameraPosition(position),
+                        400
+                    )
+                }
+            }
+        }
+        styleFloatingButton(compassButton)
+        val compassButtonParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            setMargins(0, 0, 48, 372) // Stacked cleanly above CACHE THIS AREA
+        }
+        rootLayout.addView(compassButton, compassButtonParams)
+
+
         locationButton = Button(this).apply {
             text = "⌖"
             //textSize = 48f
             //setBackgroundColor(Color.TRANSPARENT)
 
             setOnClickListener {
-                getCurrentLocation()
+                moveToCurrentLocation()
             }
         }
         styleFloatingButton(locationButton)
@@ -185,6 +260,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 val btn = this
                 mapView.getMapAsync { map ->
+                    map.uiSettings.isTiltGesturesEnabled = true
                     val target = map.cameraPosition.target ?: return@getMapAsync
                     val currentStyle = map.style ?: return@getMapAsync
 
@@ -262,8 +338,10 @@ class MainActivity : ComponentActivity() {
 
         //initMap()
         mapView.getMapAsync { map ->
+            map.uiSettings.isTiltGesturesEnabled = true
             val styleBuilder = Style.Builder().fromUri(styleUrl)
             map.setStyle(styleBuilder) { style ->
+                mapLibreMap = map
                 setupWaypoints(map, style)
 
                 val density = resources.displayMetrics.density
@@ -314,11 +392,24 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         mapView.onResume()
+        if (compassMode) {
+            sensorManager.registerListener(
+                this@MainActivity,
+                accelerometer,
+                SensorManager.SENSOR_DELAY_UI
+            )
+            sensorManager.registerListener(
+                this@MainActivity,
+                magnetometer,
+                SensorManager.SENSOR_DELAY_UI
+            )
+        }
     }
 
     override fun onPause() {
         super.onPause()
         mapView.onPause()
+        sensorManager.unregisterListener(this@MainActivity)
     }
 
     override fun onStop() {
@@ -489,7 +580,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun getCurrentLocation() {
+    private fun moveToCurrentLocation() {
         val finePermGranted = ContextCompat.checkSelfPermission(
             this@MainActivity,
             Manifest.permission.ACCESS_FINE_LOCATION
@@ -504,28 +595,10 @@ class MainActivity : ComponentActivity() {
             fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
                 if (loc != null) {
                     mapView.getMapAsync { map ->
-                        val styleBuilder = Style.Builder().fromUri(styleUrl)
-                        map.setStyle(styleBuilder) { style ->
-                            val density = resources.displayMetrics.density
-                            val scaleBarPlugin = ScaleBarPlugin(mapView, map)
-                            val scaleBarOptions = ScaleBarOptions(this).apply {
-                                //setTextColor(R.color.scale_bar_text)
-                                setTextSize(12f * density)
-                                setBarHeight(4f * density)
-                                setBorderWidth(1.5f * density)
-                                setRefreshInterval(15)
-                                setMarginTop(40f * density)
-                                setMarginLeft(16f * density)
-                                //setMetricTable(true) // Meters and kilometers
-                            }
-                            scaleBarPlugin.create(scaleBarOptions)
-
-                            map.cameraPosition = CameraPosition.Builder()
-                                .target(LatLng(loc.latitude, loc.longitude))
-                                .zoom(12.0)
-                                .build()
-                            enableLocationComponent(map, style)
-                        }
+                        map.cameraPosition = CameraPosition.Builder()
+                            .target(LatLng(loc.latitude, loc.longitude))
+                            .zoom(12.0)
+                            .build()
                     }
                 } else {
                     val cts = CancellationTokenSource()
@@ -536,33 +609,15 @@ class MainActivity : ComponentActivity() {
                         .addOnSuccessListener { freshLoc ->
                             if (freshLoc != null) {
                                 mapView.getMapAsync { map ->
-                                    val styleBuilder = Style.Builder().fromUri(styleUrl)
-                                    map.setStyle(styleBuilder) { style ->
-                                        val density = resources.displayMetrics.density
-                                        val scaleBarPlugin = ScaleBarPlugin(mapView, map)
-                                        val scaleBarOptions = ScaleBarOptions(this).apply {
-                                            //setTextColor(R.color.scale_bar_text)
-                                            setTextSize(12f * density)
-                                            setBarHeight(4f * density)
-                                            setBorderWidth(1.5f * density)
-                                            setRefreshInterval(15)
-                                            setMarginTop(40f * density)
-                                            setMarginLeft(16f * density)
-                                            //setMetricTable(true) // Meters and kilometers
-                                        }
-                                        scaleBarPlugin.create(scaleBarOptions)
-
-                                        map.cameraPosition = CameraPosition.Builder()
-                                            .target(
-                                                LatLng(
-                                                    freshLoc.latitude,
-                                                    freshLoc.longitude
-                                                )
+                                    map.cameraPosition = CameraPosition.Builder()
+                                        .target(
+                                            LatLng(
+                                                freshLoc.latitude,
+                                                freshLoc.longitude
                                             )
-                                            .zoom(12.0)
-                                            .build()
-                                        enableLocationComponent(map, style)
-                                    }
+                                        )
+                                        .zoom(12.0)
+                                        .build()
                                 }
                             } else {
                                 Snackbar.make(
@@ -1084,7 +1139,7 @@ class MainActivity : ComponentActivity() {
         val density = resources.displayMetrics.density
         val width = (32 * density).toInt()
         val height = (40 * density).toInt()
-        val bitmap = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(width, height)
         val canvas = android.graphics.Canvas(bitmap)
 
         val cx = width / 2f
@@ -1092,7 +1147,7 @@ class MainActivity : ComponentActivity() {
         val radius = (width / 2f) - (2 * density)
 
         val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D32F2F") // Bold crimson red
+            color = "#D32F2F".toColorInt() // Bold crimson red
             style = android.graphics.Paint.Style.FILL
         }
         val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -1134,7 +1189,7 @@ class MainActivity : ComponentActivity() {
         if (style.getLayer("route-line-layer") == null) {
             style.addLayer(
                 LineLayer("route-line-layer", "route-line-source").withProperties(
-                    lineColor(Color.parseColor("#E53935")),
+                    lineColor("#E53935".toColorInt()),
                     lineWidth(3f),
                     lineDasharray(arrayOf(2f, 1.5f))
                 )
@@ -1149,6 +1204,81 @@ class MainActivity : ComponentActivity() {
                     iconIgnorePlacement(true)
                 )
             )
+        }
+    }
+
+    override fun onAccuracyChanged(p0: Sensor?, p1: Int) {
+
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+
+        if (event == null) return
+
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                accelXHistory.addLast(event.values[0])
+                if (accelXHistory.size > HISTORY_SIZE) {
+                    accelXHistory.removeFirst()
+                }
+                gravity[0] = accelXHistory.average().toFloat()
+                accelYHistory.addLast(event.values[1])
+                if (accelYHistory.size > HISTORY_SIZE) {
+                    accelYHistory.removeFirst()
+                }
+                gravity[1] = accelYHistory.average().toFloat()
+                accelZHistory.addLast(event.values[2])
+                if (accelZHistory.size > HISTORY_SIZE) {
+                    accelZHistory.removeFirst()
+                }
+                gravity[2] = accelZHistory.average().toFloat()
+            }
+
+            Sensor.TYPE_MAGNETIC_FIELD -> {
+                magnetXHistory.addLast(event.values[0])
+                if (magnetXHistory.size > HISTORY_SIZE) {
+                    magnetXHistory.removeFirst()
+                }
+                geomagnetic[0] = magnetXHistory.average().toFloat()
+                magnetYHistory.addLast(event.values[1])
+                if (magnetYHistory.size > HISTORY_SIZE) {
+                    magnetYHistory.removeFirst()
+                }
+                geomagnetic[1] = magnetYHistory.average().toFloat()
+                magnetZHistory.addLast(event.values[2])
+                if (magnetZHistory.size > HISTORY_SIZE) {
+                    magnetZHistory.removeFirst()
+                }
+                geomagnetic[2] = magnetZHistory.average().toFloat()
+            }
+        }
+        if (SensorManager.getRotationMatrix(
+                rotationMatrix,
+                inclinationMatrix,
+                gravity,
+                geomagnetic
+            )
+        ) {
+            SensorManager.getOrientation(rotationMatrix, orientation)
+
+            var bearing = Math.toDegrees(
+                orientation[0].toDouble()
+            ).toFloat()
+
+            bearing = (bearing + 360f) % 360f
+
+            if (::mapLibreMap.isInitialized && compassMode) {
+                val current = mapLibreMap.cameraPosition
+
+                val position = CameraPosition.Builder(current)
+                    .bearing(bearing.toDouble())
+                    .build()
+
+                mapLibreMap.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(position),
+                    300
+                )
+            }
         }
     }
 }

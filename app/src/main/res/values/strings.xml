@@ -5,4 +5,5 @@
     <string name="downloaded">Downloaded</string>
     <string name="retry">Retry</string>
     <string name="building_contours">Building contours…</string>
+    <string name="compass">🧭</string>
 </resources>
