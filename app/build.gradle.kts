@@ -55,6 +55,7 @@ dependencies {
     //implementation(libs.maplibre.compose)
     //runtimeOnly(libs.maplibre.compose.runtime.vulkan.android)
     implementation(libs.material)
+    implementation(libs.android.plugin.scalebar.v9)
 
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))

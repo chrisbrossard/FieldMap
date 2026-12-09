@@ -1,5 +1,6 @@
 [versions]
 agp = "9.5.3"
+androidPluginScalebarV9 = "3.0.2"
 androidSdk = "13.8.0"
 androidSdkVersion = "11.8.0"
 androidxLifecycleRuntimeKtx = "2.8.7"
@@ -18,6 +19,7 @@ material = "1.14.0"
 playServicesLocation = "21.4.0"
 
 [libraries]
+android-plugin-scalebar-v9 = { module = "org.maplibre.gl:android-plugin-scalebar-v9", version.ref = "androidPluginScalebarV9" }
 android-sdk = { module = "org.maplibre.gl:android-sdk", version.ref = "androidSdk" }
 android-sdk-v1180 = { module = "org.maplibre.gl:android-sdk", version.ref = "androidSdkVersion" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }

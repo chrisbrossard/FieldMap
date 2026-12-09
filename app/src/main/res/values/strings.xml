@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">Field Map</string>
+    <string name="download_terrain">Download Terrain</string>
+    <string name="downloading">Downloading…</string>
+    <string name="downloaded">Downloaded</string>
+    <string name="retry">Retry</string>
+    <string name="building_contours">Building contours…</string>
 </resources>

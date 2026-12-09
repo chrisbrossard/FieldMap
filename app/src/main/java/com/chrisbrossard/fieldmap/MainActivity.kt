@@ -1,5 +1,8 @@
 package com.chrisbrossard.fieldmap
 
+import java.util.Locale
+import org.maplibre.android.style.expressions.Expression.*
+import org.maplibre.android.style.layers.PropertyFactory.*
 import android.util.JsonWriter
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -78,11 +81,22 @@ import org.maplibre.geojson.MultiLineString
 import com.google.android.material.snackbar.Snackbar
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Typeface
 import android.net.Uri
 import android.provider.Settings
+import android.view.View
+import android.widget.TextView
+import androidx.core.content.edit
+import androidx.core.graphics.toColorInt
+import org.maplibre.android.plugins.scalebar.ScaleBarOptions
+import org.maplibre.android.plugins.scalebar.ScaleBarPlugin
+import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
 
 class MainActivity : ComponentActivity() {
 
+    private val waypointFeatures = mutableListOf<Feature>()
+    private var selectedWaypoint: Feature? = null
+    private lateinit var waypointTooltip: TextView
     private lateinit var mapView: MapView
 
     val styleUrl = "https://" + "tiles.openfreemap.org/styles/liberty"
@@ -91,9 +105,11 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var locationButton: Button
 
+    private var isMapInitialized = false
+
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions -> // permissions not reliable
+    ) { _ -> // permissions not reliable
         val finePermGranted = ContextCompat.checkSelfPermission(
             this@MainActivity,
             Manifest.permission.ACCESS_FINE_LOCATION
@@ -147,24 +163,25 @@ class MainActivity : ComponentActivity() {
 
         locationButton = Button(this).apply {
             text = "⌖"
-            textSize = 48f
-            setBackgroundColor(Color.TRANSPARENT)
+            //textSize = 48f
+            //setBackgroundColor(Color.TRANSPARENT)
 
             setOnClickListener {
                 getCurrentLocation()
             }
         }
+        styleFloatingButton(locationButton)
         val locButtonParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, 48, 48) //210) // Stacked cleanly above CACHE THIS AREA
+            setMargins(0, 0, 48, 210) // Stacked cleanly above CACHE THIS AREA
         }
         rootLayout.addView(locationButton, locButtonParams)
 
         downloadButton = Button(this).apply {
-            text = "Download Terrain"
+            text = context.getString(R.string.download_terrain)
             setOnClickListener {
                 val btn = this
                 mapView.getMapAsync { map ->
@@ -172,7 +189,7 @@ class MainActivity : ComponentActivity() {
                     val currentStyle = map.style ?: return@getMapAsync
 
                     btn.isEnabled = false
-                    btn.text = "Downloading..."
+                    btn.text = context.getString(R.string.downloading)
 
                     lifecycleScope.launch {
                         try {
@@ -183,11 +200,11 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             val contourFile = getContourFile(target.latitude, target.longitude)
-                            getSharedPreferences("terrain_prefs", MODE_PRIVATE).edit()
-                                .putString("last_contour_file", contourFile.name)
-                                .putFloat("last_lat", target.latitude.toFloat())
-                                .putFloat("last_lon", target.longitude.toFloat())
-                                .apply()
+                            getSharedPreferences("terrain_prefs", MODE_PRIVATE).edit {
+                                putString("last_contour_file", contourFile.name)
+                                    .putFloat("last_lat", target.latitude.toFloat())
+                                    .putFloat("last_lon", target.longitude.toFloat())
+                                }
 
                             addTerrainAndContoursToMap(
                                 currentStyle,
@@ -196,9 +213,9 @@ class MainActivity : ComponentActivity() {
                                     target.longitude
                                 )
                             ) //target.latitude, target.longitude) //contours) //target.latitude, target.longitude)
-                            btn.text = "Downloaded"
+                            btn.text = context.getString(R.string.downloaded)
                         } catch (e: Exception) {
-                            btn.text = "Retry"
+                            btn.text = context.getString(R.string.retry)
                         } finally {
                             btn.isEnabled = true
                         }
@@ -206,22 +223,63 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-
+        styleFloatingButton(downloadButton)
+        val icon = ContextCompat.getDrawable(this, android.R.drawable.stat_sys_download)?.apply {
+            setTint("#1F2937".toColorInt())
+        }
+        downloadButton.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null)
+        downloadButton.compoundDrawablePadding = (8 * resources.displayMetrics.density).toInt()
         val params = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, 48, 210) // Bottom-right padding
+            setMargins(0, 0, 48, 48) // Bottom-right padding
         }
 
         rootLayout.addView(downloadButton, params)
 
+        waypointTooltip = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor("#1F2937".toColorInt())
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            val density = resources.displayMetrics.density
+            setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
+            elevation = 8f * density
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 16f * density
+                setColor(Color.WHITE)
+                setStroke((1 * density).toInt(), "#D1D5DB".toColorInt())
+            }
+        }
+        rootLayout.addView(waypointTooltip, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ))
+
         setContentView(rootLayout)
 
+        //initMap()
         mapView.getMapAsync { map ->
             val styleBuilder = Style.Builder().fromUri(styleUrl)
             map.setStyle(styleBuilder) { style ->
+                setupWaypoints(map, style)
+
+                val density = resources.displayMetrics.density
+                val scaleBarPlugin = ScaleBarPlugin(mapView, map)
+                val scaleBarOptions = ScaleBarOptions(this).apply {
+                    //setTextColor(R.color.scale_bar_text)
+                    setTextSize(12f * density)
+                    setBarHeight(4f * density)
+                    setBorderWidth(1.5f * density)
+                    setRefreshInterval(15)
+                    setMarginTop(40f * density)
+                    setMarginLeft(16f * density)
+                    //setMetricTable(true) // Meters and kilometers
+                }
+                scaleBarPlugin.create(scaleBarOptions)
+
                 val prefs = getSharedPreferences("terrain_prefs", MODE_PRIVATE)
                 val savedFileName = prefs.getString("last_contour_file", null)
                 val savedFile = savedFileName?.let { File(File(filesDir, "contours"), it) }
@@ -246,8 +304,6 @@ class MainActivity : ComponentActivity() {
                 enableLocationComponent(map, style)
             }
         }
-
-
     }
 
     override fun onStart() {
@@ -289,6 +345,150 @@ class MainActivity : ComponentActivity() {
         mapView.onSaveInstanceState(outState)
     }
 
+    private fun initMap() {
+        // If the map is already set up, just enable the location dot if permission was newly granted
+        if (isMapInitialized) {
+            mapView.getMapAsync { map ->
+                map.getStyle { style ->
+                    if (hasLocationPermission()) {
+                        enableLocationComponent(map, style)
+                    }
+                }
+            }
+            return
+        }
+        isMapInitialized = true
+
+        mapView.getMapAsync { map ->
+            val styleBuilder = Style.Builder().fromUri(styleUrl)
+            map.setStyle(styleBuilder) { style ->
+                // 1. Add the MapLibre Scale Bar
+                val density = resources.displayMetrics.density
+                val scaleBarPlugin = ScaleBarPlugin(mapView, map)
+                val scaleBarOptions = ScaleBarOptions(this).apply {
+                    //setTextColor(R.color.scale_bar_text)
+                    setTextSize(12f * density)
+                    setBarHeight(4f * density)
+                    setBorderWidth(1.5f * density)
+                    setRefreshInterval(15)
+                    setMarginTop(40f * density)
+                    setMarginLeft(16f * density)
+                    //setMetricTable(true) // Meters and kilometers
+                }
+                scaleBarPlugin.create(scaleBarOptions)
+
+                // 2. Restore saved contours & camera (or fall back to default world view)
+                val prefs = getSharedPreferences("terrain_prefs", MODE_PRIVATE)
+                val savedFileName = prefs.getString("last_contour_file", null)
+                val savedFile = savedFileName?.let { File(File(filesDir, "contours"), it) }
+
+                if (savedFile != null && savedFile.exists()) {
+                    val savedLat = prefs.getFloat("last_lat", 0f).toDouble()
+                    val savedLon = prefs.getFloat("last_lon", 0f).toDouble()
+
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(savedLat, savedLon))
+                        .zoom(13.0)
+                        .build()
+
+                    addTerrainAndContoursToMap(style, savedFile)
+                } else {
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(0.0, 0.0))
+                        .zoom(1.0)
+                        .build()
+                }
+
+                // 3. Enable blue GPS dot if location permission is granted
+                if (hasLocationPermission()) {
+                    enableLocationComponent(map, style)
+                }
+            }
+        }
+    }
+
+    private fun setupWaypoints(map: MapLibreMap, style: Style) {
+        // 1. Register a built-in pin icon on the map style
+        /*val pinDrawable = ContextCompat.getDrawable(this, android.R.drawable.ic_menu_mylocation)?.apply {
+            setTint("#D32F2F".toColorInt()) // High-contrast red pin
+        }
+        if (pinDrawable != null) {
+            style.addImage("waypoint-pin", pinDrawable)
+        }*/
+
+        style.removeLayer("waypoints-layer")
+        style.removeLayer("route-line-layer")
+        style.removeSource("waypoints-source")
+        style.removeSource("route-line-source")
+        style.removeImage("waypoint-pin")
+
+        style.addImage("waypoint-pin", createWaypointPinBitmap())
+
+        style.addSource(GeoJsonSource("route-line-source"))
+        style.addSource(GeoJsonSource("waypoints-source"))
+
+        style.addLayer(
+            LineLayer("route-line-layer", "route-line-source").withProperties(
+                lineColor("#E53935".toColorInt()),
+                lineWidth(3f),
+                lineDasharray(arrayOf(2f, 1.5f))
+            )
+        )
+
+        style.addLayer(
+            SymbolLayer("waypoints-layer", "waypoints-source").withProperties(
+                iconImage("waypoint-pin"),
+                iconAnchor(org.maplibre.android.style.layers.Property.ICON_ANCHOR_BOTTOM),
+                iconAllowOverlap(true),
+                iconIgnorePlacement(true)
+            )
+        )
+
+        // 3. Long-press anywhere on the map to drop a new waypoint
+        map.addOnMapLongClickListener { latLng ->
+            val index = waypointFeatures.size + 1
+            val point = Point.fromLngLat(latLng.longitude, latLng.latitude)
+            val feature = Feature.fromGeometry(point).apply {
+                addStringProperty("id", "wp_$index")
+                addStringProperty("title", "Waypoint $index")
+                addStringProperty(
+                    "coords",
+                    String.format(Locale.US, "%.4f, %.4f", latLng.latitude, latLng.longitude))
+            }
+            waypointFeatures.add(feature)
+            map.getStyle { activeStyle ->
+                refreshWaypointLayers(activeStyle)
+            }
+            showTooltip(map, feature)
+            true
+        }
+
+        // 4. Tap an existing marker to show its tooltip (with a 24dp finger hit-box)
+        map.addOnMapClickListener { latLng ->
+            val screenPt = map.projection.toScreenLocation(latLng)
+            val hitRadius = 24f * resources.displayMetrics.density
+            val hitBox = android.graphics.RectF(
+                screenPt.x - hitRadius, screenPt.y - hitRadius,
+                screenPt.x + hitRadius, screenPt.y + hitRadius
+            )
+
+            val hits = map.queryRenderedFeatures(hitBox, "waypoints-layer")
+            if (hits.isNotEmpty()) {
+                showTooltip(map, hits.first())
+                true
+            } else {
+                selectedWaypoint = null
+                waypointTooltip.visibility = View.GONE
+                false
+            }
+        }
+
+        // 5. Keep the tooltip anchored above the pin as the user pans/zooms
+        map.addOnCameraMoveListener {
+            selectedWaypoint?.let { updateTooltipPosition(map, it) }
+        }
+    }
+
     private fun getCurrentLocation() {
         val finePermGranted = ContextCompat.checkSelfPermission(
             this@MainActivity,
@@ -306,6 +506,20 @@ class MainActivity : ComponentActivity() {
                     mapView.getMapAsync { map ->
                         val styleBuilder = Style.Builder().fromUri(styleUrl)
                         map.setStyle(styleBuilder) { style ->
+                            val density = resources.displayMetrics.density
+                            val scaleBarPlugin = ScaleBarPlugin(mapView, map)
+                            val scaleBarOptions = ScaleBarOptions(this).apply {
+                                //setTextColor(R.color.scale_bar_text)
+                                setTextSize(12f * density)
+                                setBarHeight(4f * density)
+                                setBorderWidth(1.5f * density)
+                                setRefreshInterval(15)
+                                setMarginTop(40f * density)
+                                setMarginLeft(16f * density)
+                                //setMetricTable(true) // Meters and kilometers
+                            }
+                            scaleBarPlugin.create(scaleBarOptions)
+
                             map.cameraPosition = CameraPosition.Builder()
                                 .target(LatLng(loc.latitude, loc.longitude))
                                 .zoom(12.0)
@@ -324,6 +538,20 @@ class MainActivity : ComponentActivity() {
                                 mapView.getMapAsync { map ->
                                     val styleBuilder = Style.Builder().fromUri(styleUrl)
                                     map.setStyle(styleBuilder) { style ->
+                                        val density = resources.displayMetrics.density
+                                        val scaleBarPlugin = ScaleBarPlugin(mapView, map)
+                                        val scaleBarOptions = ScaleBarOptions(this).apply {
+                                            //setTextColor(R.color.scale_bar_text)
+                                            setTextSize(12f * density)
+                                            setBarHeight(4f * density)
+                                            setBorderWidth(1.5f * density)
+                                            setRefreshInterval(15)
+                                            setMarginTop(40f * density)
+                                            setMarginLeft(16f * density)
+                                            //setMetricTable(true) // Meters and kilometers
+                                        }
+                                        scaleBarPlugin.create(scaleBarOptions)
+
                                         map.cameraPosition = CameraPosition.Builder()
                                             .target(
                                                 LatLng(
@@ -393,7 +621,6 @@ class MainActivity : ComponentActivity() {
         locationComponent.isLocationComponentEnabled = true
         locationComponent.cameraMode = CameraMode.NONE // Keeps free panning/zooming
         locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
-
     }
 
     private fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
@@ -470,7 +697,7 @@ class MainActivity : ComponentActivity() {
         //val featureCollection: FeatureCollection = buildContoursFromGrid(elevationGrid, cols, rows)
 
         runOnUiThread {
-            downloadButton.text = "Building contours..."
+            downloadButton.text = getString(R.string.building_contours)
         }
         val contours = generateContourFeatures(
             grid = elevationGrid,
@@ -662,8 +889,8 @@ class MainActivity : ComponentActivity() {
                     lineColor(
                         switchCase(
                             get("is_major"),
-                            color(Color.parseColor("#5D4037")),
-                            color(Color.parseColor("#8D6E63"))
+                            color("#5D4037".toColorInt()),
+                            color("#8D6E63".toColorInt())
                         )
                     ),
                     lineWidth(
@@ -686,7 +913,7 @@ class MainActivity : ComponentActivity() {
                             textField(concat(toString(get("ele")), literal("m"))),
                             textSize(10f),
                             textFont(arrayOf("Noto Sans Regular")),
-                            textColor(Color.parseColor("#3E2723")),
+                            textColor("#3E2723".toColorInt()),
                             textHaloColor(Color.WHITE),
                             textHaloWidth(1.5f)
                         )
@@ -767,6 +994,161 @@ class MainActivity : ComponentActivity() {
 
             writer.endArray()
             writer.endObject()
+        }
+    }
+
+    private fun styleFloatingButton(
+        button: Button,
+        bgColorHex: String = "#FFFFFF",
+        textColorHex: String = "#1F2937",
+        borderColorHex: String = "#D1D5DB"
+    ) {
+        val density = resources.displayMetrics.density
+        val cornerRadiusPx = 24f * density // Rounded pill shape
+        val strokeWidthPx = (1f * density).toInt()
+        val horizontalPad = (18f * density).toInt()
+        val verticalPad = (10f * density).toInt()
+
+        val shape = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+            cornerRadius = cornerRadiusPx
+            setColor(bgColorHex.toColorInt())
+            setStroke(strokeWidthPx, borderColorHex.toColorInt())
+        }
+
+        button.apply {
+            background = shape
+            setTextColor(textColorHex.toColorInt())
+            textSize = 13f
+            isAllCaps = false // Keeps "Downloaded" instead of "DOWNLOADED"
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            elevation = 6f * density // Drop shadow so it floats above the map
+            setPadding(horizontalPad, verticalPad, horizontalPad, verticalPad)
+            minHeight = 0
+            minimumHeight = 0
+        }
+    }
+
+    private fun refreshWaypointLayers(style: Style) {
+        ensureWaypointLayers(style)
+        style.getSourceAs<GeoJsonSource>("waypoints-source")
+            ?.setGeoJson(FeatureCollection.fromFeatures(waypointFeatures))
+
+        // Connect waypoints with a polyline whenever 2 or more exist
+        val points = waypointFeatures.mapNotNull { it.geometry() as? Point }
+        val lineCollection = if (points.size >= 2) {
+            FeatureCollection.fromFeature(Feature.fromGeometry(LineString.fromLngLats(points)))
+        } else {
+            FeatureCollection.fromFeatures(emptyList())
+        }
+        style.getSourceAs<GeoJsonSource>("route-line-source")?.setGeoJson(lineCollection)
+    }
+
+    private fun showTooltip(map: MapLibreMap, feature: Feature) {
+        selectedWaypoint = feature
+        val title = feature.getStringProperty("title") ?: "Waypoint"
+        val coords = feature.getStringProperty("coords") ?: ""
+        waypointTooltip.text = "$title\n$coords"
+        waypointTooltip.visibility = View.VISIBLE
+        updateTooltipPosition(map, feature)
+    }
+
+    private fun updateTooltipPosition(map: MapLibreMap, feature: Feature) {
+        val pt = feature.geometry() as? Point ?: return
+        val screenLoc = map.projection.toScreenLocation(LatLng(pt.latitude(), pt.longitude()))
+        waypointTooltip.post {
+            waypointTooltip.x = screenLoc.x - (waypointTooltip.width / 2f)
+            waypointTooltip.y = screenLoc.y - waypointTooltip.height - (28f * resources.displayMetrics.density)
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val finePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        val coarsePermGranted = ContextCompat.checkSelfPermission(
+            this@MainActivity,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) ==
+                PackageManager.PERMISSION_GRANTED
+        if (finePermGranted || coarsePermGranted) {
+            return true
+        } else {
+            return false
+        }
+    }
+
+    private fun createWaypointPinBitmap(): android.graphics.Bitmap {
+        val density = resources.displayMetrics.density
+        val width = (32 * density).toInt()
+        val height = (40 * density).toInt()
+        val bitmap = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+
+        val cx = width / 2f
+        val cy = width / 2f
+        val radius = (width / 2f) - (2 * density)
+
+        val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#D32F2F") // Bold crimson red
+            style = android.graphics.Paint.Style.FILL
+        }
+        val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            strokeWidth = 2.5f * density
+            style = android.graphics.Paint.Style.STROKE
+        }
+
+        // Teardrop pointer triangle at the bottom
+        val path = android.graphics.Path().apply {
+            moveTo(cx - radius * 0.7f, cy + radius * 0.4f)
+            lineTo(cx, height.toFloat() - (1 * density))
+            lineTo(cx + radius * 0.7f, cy + radius * 0.4f)
+            close()
+        }
+        canvas.drawPath(path, fillPaint)
+        canvas.drawPath(path, strokePaint)
+
+        // Main pin circle + white border + white center dot
+        canvas.drawCircle(cx, cy, radius, fillPaint)
+        canvas.drawCircle(cx, cy, radius, strokePaint)
+
+        fillPaint.color = Color.WHITE
+        canvas.drawCircle(cx, cy, radius * 0.35f, fillPaint)
+
+        return bitmap
+    }
+
+    private fun ensureWaypointLayers(style: Style) {
+        if (style.getImage("waypoint-pin") == null) {
+            style.addImage("waypoint-pin", createWaypointPinBitmap())
+        }
+        if (style.getSource("route-line-source") == null) {
+            style.addSource(GeoJsonSource("route-line-source"))
+        }
+        if (style.getSource("waypoints-source") == null) {
+            style.addSource(GeoJsonSource("waypoints-source"))
+        }
+        if (style.getLayer("route-line-layer") == null) {
+            style.addLayer(
+                LineLayer("route-line-layer", "route-line-source").withProperties(
+                    lineColor(Color.parseColor("#E53935")),
+                    lineWidth(3f),
+                    lineDasharray(arrayOf(2f, 1.5f))
+                )
+            )
+        }
+        if (style.getLayer("waypoints-layer") == null) {
+            style.addLayer(
+                SymbolLayer("waypoints-layer", "waypoints-source").withProperties(
+                    iconImage("waypoint-pin"),
+                    iconAnchor(org.maplibre.android.style.layers.Property.ICON_ANCHOR_BOTTOM),
+                    iconAllowOverlap(true),
+                    iconIgnorePlacement(true)
+                )
+            )
         }
     }
 }
