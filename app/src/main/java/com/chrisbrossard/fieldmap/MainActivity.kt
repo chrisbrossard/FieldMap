@@ -90,6 +90,7 @@ import android.hardware.SensorManager
 import android.net.Uri
 import android.provider.Settings
 import android.view.View
+import android.widget.EditText
 import android.widget.TextView
 import androidx.core.content.edit
 import androidx.core.graphics.toColorInt
@@ -97,6 +98,9 @@ import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.plugins.scalebar.ScaleBarOptions
 import org.maplibre.android.plugins.scalebar.ScaleBarPlugin
 import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
+import android.graphics.PointF
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import androidx.core.graphics.createBitmap
 
 class MainActivity : ComponentActivity(), SensorEventListener {
@@ -127,6 +131,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private val waypointFeatures = mutableListOf<Feature>()
     private var selectedWaypoint: Feature? = null
+    private var draggingWaypointId: String? = null
     private lateinit var waypointTooltip: TextView
     private lateinit var mapView: MapView
 
@@ -329,6 +334,50 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 setStroke((1 * density).toInt(), "#D1D5DB".toColorInt())
             }
         }
+        waypointTooltip.setOnClickListener {
+            val targetFeature = selectedWaypoint ?: return@setOnClickListener
+            val currentTitle = targetFeature.getStringProperty("title") ?: ""
+
+            val input = EditText(this).apply {
+                setText(currentTitle)
+                setSelection(text.length)
+                hint = "Waypoint name"
+                isSingleLine = true
+            }
+            val container = FrameLayout(this).apply {
+                val density = resources.displayMetrics.density
+                setPadding((20 * density).toInt(), (8 * density).toInt(), (20 * density).toInt(), 0)
+                addView(input)
+            }
+
+            AlertDialog.Builder(this)
+                .setTitle("Edit Waypoint")
+                .setView(container)
+                .setPositiveButton("Save") { _, _ ->
+                    val newTitle = input.text.toString().trim()
+                    if (newTitle.isNotEmpty()) {
+                        val targetId = targetFeature.getStringProperty("id")
+                        val index = waypointFeatures.indexOfFirst {
+                            it.getStringProperty("id") == targetId
+                        }
+                        if (index != -1) {
+                            waypointFeatures[index].addStringProperty("title", newTitle)
+                            saveWaypoints()
+                            if (::mapLibreMap.isInitialized) {
+                                mapLibreMap.getStyle { style ->
+                                    refreshWaypointLayers(style)
+                                }
+                                showTooltip(mapLibreMap, waypointFeatures[index])
+                            }
+                        }
+                    }
+                }
+                .setNeutralButton("Delete") { _, _ ->
+                    deleteWaypoint(targetFeature)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
         rootLayout.addView(waypointTooltip, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
@@ -498,6 +547,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupWaypoints(map: MapLibreMap, style: Style) {
         // 1. Register a built-in pin icon on the map style
         /*val pinDrawable = ContextCompat.getDrawable(this, android.R.drawable.ic_menu_mylocation)?.apply {
@@ -507,7 +557,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             style.addImage("waypoint-pin", pinDrawable)
         }*/
 
-        style.removeLayer("waypoints-layer")
+/*        style.removeLayer("waypoints-layer")
         style.removeLayer("route-line-layer")
         style.removeSource("waypoints-source")
         style.removeSource("route-line-source")
@@ -533,20 +583,44 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 iconAllowOverlap(true),
                 iconIgnorePlacement(true)
             )
-        )
+        )*/
 
-        // 3. Long-press anywhere on the map to drop a new waypoint
+        loadWaypoints(style)
+
+        // 3. Long-press anywhere on the map to drop a new waypoint, or drag an existing one
         map.addOnMapLongClickListener { latLng ->
-            val index = waypointFeatures.size + 1
+            val screenPt = map.projection.toScreenLocation(latLng)
+            val hitRadius = 24f * resources.displayMetrics.density
+            val hitBox = android.graphics.RectF(
+                screenPt.x - hitRadius, screenPt.y - hitRadius,
+                screenPt.x + hitRadius, screenPt.y + hitRadius
+            )
+
+            val hits = map.queryRenderedFeatures(hitBox, "waypoints-layer")
+            if (hits.isNotEmpty()) {
+                val hitId = hits.first().getStringProperty("id")
+                if (hitId != null) {
+                    draggingWaypointId = hitId
+                    selectedWaypoint = null
+                    waypointTooltip.visibility = View.GONE
+                    mapView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    return@addOnMapLongClickListener true
+                }
+            }
+
+            //val index = waypointFeatures.size + 1
+            val uniqueId = "wp_${System.currentTimeMillis()}"
+            val displayIndex = waypointFeatures.size + 1
             val point = Point.fromLngLat(latLng.longitude, latLng.latitude)
             val feature = Feature.fromGeometry(point).apply {
-                addStringProperty("id", "wp_$index")
-                addStringProperty("title", "Waypoint $index")
+                addStringProperty("id", uniqueId) //"wp_$index")
+                addStringProperty("title", "Waypoint $displayIndex")
                 addStringProperty(
                     "coords",
                     String.format(Locale.US, "%.4f, %.4f", latLng.latitude, latLng.longitude))
             }
             waypointFeatures.add(feature)
+            saveWaypoints()
             map.getStyle { activeStyle ->
                 refreshWaypointLayers(activeStyle)
             }
@@ -577,6 +651,48 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // 5. Keep the tooltip anchored above the pin as the user pans/zooms
         map.addOnCameraMoveListener {
             selectedWaypoint?.let { updateTooltipPosition(map, it) }
+        }
+
+        // 6. Drag a long-pressed pin across the map
+        mapView.setOnTouchListener { _, event ->
+            val activeDragId = draggingWaypointId ?: return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val latLng = map.projection.fromScreenLocation(PointF(event.x, event.y))
+                    val index = waypointFeatures.indexOfFirst {
+                        it.getStringProperty("id") == activeDragId
+                    }
+                    if (index != -1) {
+                        val existing = waypointFeatures[index]
+                        val newPoint = Point.fromLngLat(latLng.longitude, latLng.latitude)
+                        val updated = Feature.fromGeometry(
+                            newPoint,
+                            existing.properties(),
+                            existing.id()
+                        ).apply {
+                            addStringProperty(
+                                "coords",
+                                String.format(Locale.US, "%.4f, %.4f", latLng.latitude, latLng.longitude)
+                            )
+                        }
+                        waypointFeatures[index] = updated
+                        refreshWaypointLayers(style)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    draggingWaypointId = null
+                    saveWaypoints()
+                    val movedFeature = waypointFeatures.firstOrNull {
+                        it.getStringProperty("id") == activeDragId
+                    }
+                    if (movedFeature != null) {
+                        showTooltip(map, movedFeature)
+                    }
+                    true
+                }
+                else -> true
+            }
         }
     }
 
@@ -1103,10 +1219,53 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         selectedWaypoint = feature
         val title = feature.getStringProperty("title") ?: "Waypoint"
         val coords = feature.getStringProperty("coords") ?: ""
-        waypointTooltip.text = "$title\n$coords"
+        val meters = calculateDistanceFromStartMeters(feature)
+        val distance = if (meters <= 0.0) {
+            "Start"
+        } else if (meters < 1000.0) {
+            String.format(Locale.US, "%.0f m from start", meters)
+        } else {
+            String.format(Locale.US, "%.2f km from start", meters / 1000.0)
+        }
+        val pt = feature.geometry() as? Point
+        val ele = pt?.let {
+            getElevationAt(it.latitude(), it.longitude())
+        }
+        val gain = calculateElevationGainMeters(feature)
+        var statsLine = distance
+        if (ele != null) {
+            val elevText = if (gain != null && (gain > 0f || meters > 0.0)) {
+                String.format(Locale.US, "%.0f m elev (+%.0f m gain)", ele, gain)
+            } else {
+                String.format(Locale.US, "%.0f m elev", ele)
+            }
+            statsLine = "$distance\n$elevText"
+        }
+
+        val fullText = "$title\n$coords\n$statsLine\nTap to delete"
+        val spannable = android.text.SpannableString(fullText).apply {
+            val start = fullText.indexOf("Tap to delete")
+            setSpan(
+                android.text.style.ForegroundColorSpan("#DC2626".toColorInt()),
+                start,
+                fullText.length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
+        waypointTooltip.text = spannable
         waypointTooltip.visibility = View.VISIBLE
         updateTooltipPosition(map, feature)
     }
+
+    /*private fun showTooltip(map: MapLibreMap, feature: Feature) {
+        selectedWaypoint = feature
+        val title = feature.getStringProperty("title") ?: "Waypoint"
+        val coords = feature.getStringProperty("coords") ?: ""
+        waypointTooltip.text = "$title\n$coords"
+        waypointTooltip.visibility = View.VISIBLE
+        updateTooltipPosition(map, feature)
+    }*/
 
     private fun updateTooltipPosition(map: MapLibreMap, feature: Feature) {
         val pt = feature.geometry() as? Point ?: return
@@ -1280,6 +1439,105 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 )
             }
         }
+    }
+
+    private fun saveWaypoints() {
+        val file = File(filesDir, "waypoints.geojson")
+        val collection = FeatureCollection.fromFeatures(waypointFeatures)
+        file.writeText(collection.toJson())
+    }
+
+    private fun loadWaypoints(style: Style) {
+        val file = File(filesDir, "waypoints.geojson")
+        if (file.exists()) {
+            val collection = FeatureCollection.fromJson(file.readText())
+            waypointFeatures.clear()
+            collection.features()?.let { waypointFeatures.addAll(it) }
+        }
+        refreshWaypointLayers(style)
+    }
+
+    private fun deleteWaypoint(feature: Feature) {
+        val idToRemove = feature.getStringProperty("id")
+        waypointFeatures.removeAll { it.getStringProperty("id") == idToRemove }
+
+        selectedWaypoint = null
+        waypointTooltip.visibility = View.GONE
+
+        saveWaypoints()
+
+        mapLibreMap.getStyle { style ->
+            refreshWaypointLayers(style)
+        }
+    }
+
+    private fun calculateDistanceFromStartMeters(feature: Feature): Double {
+        val targetId = feature.getStringProperty("id")
+        val targetIndex = waypointFeatures.indexOfFirst {
+            it.getStringProperty("id") == targetId
+        }
+        if (targetIndex <= 0) return 0.0
+        var totalMeters = 0.0
+        for (i in 1..targetIndex) {
+            val prevPt = waypointFeatures[i - 1].geometry() as? Point
+            val currPt = waypointFeatures[i].geometry() as? Point
+            if (prevPt == null || currPt == null) continue
+            val prevLatLng = LatLng(prevPt.latitude(), prevPt.longitude())
+            val currLatLng = LatLng(currPt.latitude(), currPt.longitude())
+            totalMeters += prevLatLng.distanceTo(currLatLng)
+        }
+        return totalMeters
+    }
+
+    private fun calculateElevationGainMeters(feature: Feature): Float? {
+        val targetId = feature.getStringProperty("id")
+        val targetIndex = waypointFeatures.indexOfFirst {
+            it.getStringProperty("id") == targetId
+        }
+        if (targetIndex < 0) return null
+
+        var prevEle = (waypointFeatures[0].geometry() as? Point)?.let {
+            getElevationAt(it.latitude(), it.longitude())
+        }
+        if (targetIndex == 0) return if (prevEle != null) 0f else null
+
+        var totalGain = 0f
+        var hasValidSegment = false
+        for (i in 1..targetIndex) {
+            val currEle = (waypointFeatures[i].geometry() as? Point)?.let {
+                getElevationAt(it.latitude(), it.longitude())
+            }
+            if (prevEle != null && currEle != null) {
+                hasValidSegment = true
+                val diff = currEle - prevEle
+                if (diff > 0f) {
+                    totalGain += diff
+                }
+            }
+            prevEle = currEle
+        }
+        return if (hasValidSegment) totalGain else null
+    }
+
+    private fun getElevationAt(lat: Double, lon: Double): Float? {
+        val tx = lonToTileX(lon, zoomLevel)
+        val ty = latToTileY(lat, zoomLevel)
+        val tileFile = File(
+            filesDir,
+            "terrarium_tiles/$zoomLevel/${tx}_${ty}.png")
+        if (!tileFile.exists()) return null
+        val exactTileX = (lon + 180.0) / 360.0 * (1 shl zoomLevel)
+        val rad = Math.toRadians(lat)
+        val exactTileY = (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0 * (1 shl zoomLevel)
+        val px = ((exactTileX - tx) * 256).toInt().coerceIn(0, 255)
+        val py = ((exactTileY - ty) * 256).toInt().coerceIn(0, 255)
+        val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath) ?: return null
+        val pixel = bitmap.getPixel(px, py)
+        bitmap.recycle()
+        val r = Color.red(pixel)
+        val g = Color.green(pixel)
+        val b = Color.blue(pixel)
+        return (r * 256f + g + b / 256f) - 32768f
     }
 }
 
