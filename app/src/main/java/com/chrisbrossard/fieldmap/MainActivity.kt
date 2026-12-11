@@ -101,6 +101,7 @@ import org.maplibre.android.style.layers.PropertyFactory.lineDasharray
 import android.graphics.PointF
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
 
 class MainActivity : ComponentActivity(), SensorEventListener {
@@ -201,6 +202,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         val rootLayout = FrameLayout(this)
         rootLayout.addView(mapView)
+
+        val exportGpxButton = Button(this).apply {
+            text = "Export GPX"
+            setOnClickListener {
+                exportWaypointsToGpx()
+            }
+        }
+        styleFloatingButton(exportGpxButton)
+        val exportGpxButtonParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.END
+            setMargins(0, 0, 48, 534) // Stacked cleanly above compassButton
+        }
+        rootLayout.addView(exportGpxButton, exportGpxButtonParams)
 
         val compassButton = Button(this).apply {
             text = getString(R.string.compass)
@@ -1538,6 +1555,79 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val g = Color.green(pixel)
         val b = Color.blue(pixel)
         return (r * 256f + g + b / 256f) - 32768f
+    }
+
+    private fun exportWaypointsToGpx() {
+        if (waypointFeatures.isEmpty()) {
+            Snackbar.make(mapView, "No waypoints to export", Snackbar.LENGTH_SHORT).show()
+            return
+        }
+
+        val wptBuilder = StringBuilder()
+        val rteptBuilder = StringBuilder()
+
+        waypointFeatures.forEachIndexed { index, feature ->
+            val pt = feature.geometry() as? Point ?: return@forEachIndexed
+            val lat = pt.latitude()
+            val lon = pt.longitude()
+            val rawTitle = feature.getStringProperty("title") ?: "Waypoint ${index + 1}"
+            val escapedTitle = escapeXml(rawTitle)
+            val ele = getElevationAt(lat, lon)
+            val latStr = String.format(Locale.US, "%.6f", lat)
+            val lonStr = String.format(Locale.US, "%.6f", lon)
+
+            wptBuilder.append("  <wpt lat=\"$latStr\" lon=\"$lonStr\">\n")
+            if (ele != null) {
+                wptBuilder.append(String.format(Locale.US, "    <ele>%.1f</ele>\n", ele))
+            }
+            wptBuilder.append("    <name>$escapedTitle</name>\n")
+            wptBuilder.append("  </wpt>\n")
+
+            rteptBuilder.append("    <rtept lat=\"$latStr\" lon=\"$lonStr\">\n")
+            if (ele != null) {
+                rteptBuilder.append(String.format(Locale.US, "      <ele>%.1f</ele>\n", ele))
+            }
+            rteptBuilder.append("      <name>$escapedTitle</name>\n")
+            rteptBuilder.append("    </rtept>\n")
+        }
+
+        val gpxXml = buildString {
+            append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            append("<gpx version=\"1.1\" creator=\"Field Map\" ")
+            append("xmlns=\"http://www.topografix.com/GPX/1/1\" ")
+            append("xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ")
+            append("xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd\">\n")
+            append("  <metadata>\n")
+            append("    <name>Field Map Route</name>\n")
+            append("  </metadata>\n")
+            append(wptBuilder)
+            append("  <rte>\n")
+            append("    <name>Field Map Route</name>\n")
+            append(rteptBuilder)
+            append("  </rte>\n")
+            append("</gpx>\n")
+        }
+
+        val gpxFile = File(cacheDir, "fieldmap_route.gpx")
+        gpxFile.writeText(gpxXml, Charsets.UTF_8)
+
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", gpxFile)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/gpx+xml"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "Field Map Route")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "Export GPX"))
+    }
+
+    private fun escapeXml(text: String): String {
+        return text
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
     }
 }
 
