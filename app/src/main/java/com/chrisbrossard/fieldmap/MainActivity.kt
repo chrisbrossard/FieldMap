@@ -46,7 +46,14 @@ import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URL
+import android.widget.Toast
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Looper
+import org.maplibre.android.location.engine.LocationEngineRequest
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan
@@ -106,6 +113,8 @@ import androidx.core.graphics.createBitmap
 
 class MainActivity : ComponentActivity(), SensorEventListener {
 
+    private lateinit var loadedStyle: Style
+
     val rotationMatrix = FloatArray(9)
     val inclinationMatrix = FloatArray(9)
     val orientation = FloatArray(3)
@@ -142,6 +151,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private lateinit var locationButton: Button
 
+    private val nativeGpsListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            if (::mapLibreMap.isInitialized) {
+                if (mapLibreMap.locationComponent.isLocationComponentActivated && mapLibreMap.locationComponent.isLocationComponentEnabled) {
+                    mapLibreMap.locationComponent.forceLocationUpdate(location)
+                }
+            }
+        }
+        @Deprecated("Deprecated in API 29")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+
     private var isMapInitialized = false
 
     private val locationPermissionLauncher = registerForActivityResult(
@@ -158,6 +181,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         ) ==
                 PackageManager.PERMISSION_GRANTED
         if (finePermGranted || coarsePermGranted) {
+            mapView.getMapAsync { map ->
+                enableLocationComponent(map, loadedStyle)
+            }
             moveToCurrentLocation()
         } else {
             AlertDialog.Builder(this)
@@ -167,6 +193,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                             "to show your position on the map."
                 )
                 .setPositiveButton("Retry") { _, _ ->
+                    mapView.getMapAsync { map ->
+                        enableLocationComponent(map, loadedStyle)
+                    }
                     moveToCurrentLocation()
                 }
                 .setNegativeButton("Settings") { _, _ ->
@@ -184,7 +213,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         LocationServices.getFusedLocationProviderClient(this)
     }
 
-    private val boxSizeKm = 10.0
+    private val boxSizeKm = 15.0
 
     private val zoomLevel = 12
 
@@ -204,7 +233,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         rootLayout.addView(mapView)
 
         val exportGpxButton = Button(this).apply {
-            text = "Export GPX"
+            text = "Export GPX" //context.getString(R.string.export_gpx)
             setOnClickListener {
                 exportWaypointsToGpx()
             }
@@ -256,7 +285,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             setMargins(0, 0, 48, 372) // Stacked cleanly above CACHE THIS AREA
         }
         rootLayout.addView(compassButton, compassButtonParams)
-
 
         locationButton = Button(this).apply {
             text = "⌖"
@@ -407,6 +435,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             map.uiSettings.isTiltGesturesEnabled = true
             val styleBuilder = Style.Builder().fromUri(styleUrl)
             map.setStyle(styleBuilder) { style ->
+                loadedStyle = style
                 mapLibreMap = map
                 setupWaypoints(map, style)
 
@@ -470,17 +499,129 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 SensorManager.SENSOR_DELAY_UI
             )
         }
+        startGpsUpdates()
     }
 
     override fun onPause() {
         super.onPause()
         mapView.onPause()
         sensorManager.unregisterListener(this@MainActivity)
+        stopGpsUpdates()
     }
 
     override fun onStop() {
         super.onStop()
+        stopGpsUpdates()
         mapView.onStop()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startGpsUpdates() {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPermission) return
+
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        val hasFine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val minTimeMs = 10000L
+        val minDistanceM = 5f
+
+        try {
+            locationManager.removeUpdates(nativeGpsListener)
+
+            if (hasFine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                val lastGps = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                if (lastGps != null && ::mapLibreMap.isInitialized) {
+                    if (mapLibreMap.locationComponent.isLocationComponentActivated && mapLibreMap.locationComponent.isLocationComponentEnabled) {
+                        mapLibreMap.locationComponent.forceLocationUpdate(lastGps)
+                    }
+                }
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    minTimeMs,
+                    minDistanceM,
+                    nativeGpsListener,
+                    Looper.getMainLooper()
+                )
+            } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                val lastNetwork = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                if (lastNetwork != null && ::mapLibreMap.isInitialized) {
+                    if (mapLibreMap.locationComponent.isLocationComponentActivated && mapLibreMap.locationComponent.isLocationComponentEnabled) {
+                        mapLibreMap.locationComponent.forceLocationUpdate(lastNetwork)
+                    }
+                }
+                locationManager.requestLocationUpdates(
+                    LocationManager.NETWORK_PROVIDER,
+                    minTimeMs,
+                    minDistanceM,
+                    nativeGpsListener,
+                    Looper.getMainLooper()
+                )
+            }
+        } catch (e: SecurityException) {
+            android.util.Log.e("OfflineGPS", "Failed to request native location updates", e)
+        }
+    }
+
+    private fun stopGpsUpdates() {
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        try {
+            locationManager?.removeUpdates(nativeGpsListener)
+        } catch (e: Exception) {
+            // Ignore
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val activeDragId = draggingWaypointId
+        if (activeDragId != null && ::mapLibreMap.isInitialized) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val latLng = mapLibreMap.projection.fromScreenLocation(PointF(ev.x, ev.y))
+                    val index = waypointFeatures.indexOfFirst {
+                        it.getStringProperty("id") == activeDragId
+                    }
+                    if (index != -1) {
+                        val existing = waypointFeatures[index]
+                        val newPoint = Point.fromLngLat(latLng.longitude, latLng.latitude)
+                        val updated = Feature.fromGeometry(
+                            newPoint,
+                            existing.properties(),
+                            existing.id()
+                        ).apply {
+                            addStringProperty(
+                                "coords",
+                                String.format(Locale.US, "%.4f, %.4f", latLng.latitude, latLng.longitude)
+                            )
+                        }
+                        waypointFeatures[index] = updated
+                        mapLibreMap.getStyle { style ->
+                            refreshWaypointLayers(style)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    draggingWaypointId = null
+                    saveWaypoints()
+                    val movedFeature = waypointFeatures.firstOrNull {
+                        it.getStringProperty("id") == activeDragId
+                    }
+                    if (movedFeature != null) {
+                        showTooltip(mapLibreMap, movedFeature)
+                    }
+                }
+            }
+        } else if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            draggingWaypointId = null
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onLowMemory() {
@@ -502,7 +643,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         mapView.onSaveInstanceState(outState)
     }
 
-    private fun initMap() {
+/*    private fun initMap() {
         // If the map is already set up, just enable the location dot if permission was newly granted
         if (isMapInitialized) {
             mapView.getMapAsync { map ->
@@ -562,7 +703,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
         }
-    }
+    }*/
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupWaypoints(map: MapLibreMap, style: Style) {
@@ -717,38 +858,47 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val finePermGranted = ContextCompat.checkSelfPermission(
             this@MainActivity,
             Manifest.permission.ACCESS_FINE_LOCATION
-        ) ==
-                PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
         val coarsePermGranted = ContextCompat.checkSelfPermission(
             this@MainActivity,
             Manifest.permission.ACCESS_COARSE_LOCATION
-        ) ==
-                PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
+
         if (finePermGranted || coarsePermGranted) {
-            fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-                if (loc != null) {
-                    mapView.getMapAsync { map ->
-                        map.cameraPosition = CameraPosition.Builder()
-                            .target(LatLng(loc.latitude, loc.longitude))
-                            .zoom(12.0)
-                            .build()
-                    }
-                } else {
-                    val cts = CancellationTokenSource()
-                    fusedLocationClient.getCurrentLocation(
-                        Priority.PRIORITY_HIGH_ACCURACY,
-                        cts.token
-                    )
-                        .addOnSuccessListener { freshLoc ->
+            val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val directGpsLoc = try {
+                locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                    ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            } catch (e: SecurityException) {
+                null
+            }
+
+            if (directGpsLoc != null) {
+                mapView.getMapAsync { map ->
+                    map.cameraPosition = CameraPosition.Builder()
+                        .target(LatLng(directGpsLoc.latitude, directGpsLoc.longitude))
+                        .zoom(12.0)
+                        .build()
+                }
+            } else {
+                fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        mapView.getMapAsync { map ->
+                            map.cameraPosition = CameraPosition.Builder()
+                                .target(LatLng(loc.latitude, loc.longitude))
+                                .zoom(12.0)
+                                .build()
+                        }
+                    } else {
+                        val cts = CancellationTokenSource()
+                        fusedLocationClient.getCurrentLocation(
+                            Priority.PRIORITY_HIGH_ACCURACY,
+                            cts.token
+                        ).addOnSuccessListener { freshLoc ->
                             if (freshLoc != null) {
                                 mapView.getMapAsync { map ->
                                     map.cameraPosition = CameraPosition.Builder()
-                                        .target(
-                                            LatLng(
-                                                freshLoc.latitude,
-                                                freshLoc.longitude
-                                            )
-                                        )
+                                        .target(LatLng(freshLoc.latitude, freshLoc.longitude))
                                         .zoom(12.0)
                                         .build()
                                 }
@@ -757,24 +907,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                                     findViewById(android.R.id.content),
                                     "Unable to obtain location",
                                     Snackbar.LENGTH_LONG
-                                )
-                                    .setAction("Retry") {
-                                        //getCurrentLocation()
-                                    }
-                                    .show()
+                                ).show()
                             }
-                        }
-                        .addOnFailureListener { e ->
+                        }.addOnFailureListener {
                             Snackbar.make(
                                 findViewById(android.R.id.content),
                                 "Unable to obtain location",
                                 Snackbar.LENGTH_LONG
-                            )
-                                .setAction("Retry") {
-                                    //getCurrentLocation()
-                                }
-                                .show()
+                            ).show()
                         }
+                    }
+                }.addOnFailureListener {
+                    Snackbar.make(
+                        findViewById(android.R.id.content),
+                        "Unable to obtain location",
+                        Snackbar.LENGTH_LONG
+                    ).show()
                 }
             }
         } else {
@@ -801,7 +949,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (!locationComponent.isLocationComponentActivated) {
             val activationOptions = LocationComponentActivationOptions
                 .builder(this, style)
-                .useDefaultLocationEngine(true)
+                .useDefaultLocationEngine(false)
                 .build()
             locationComponent.activateLocationComponent(activationOptions)
         }
@@ -809,19 +957,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         locationComponent.isLocationComponentEnabled = true
         locationComponent.cameraMode = CameraMode.NONE // Keeps free panning/zooming
         locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
+
+        startGpsUpdates()
     }
 
-    private fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
+    private suspend fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
         // 1. Define a cache file based on coordinates, box size, and zoom level
-        val contourDir = File(filesDir, "contours").apply { mkdirs() }
-        val fileName =
-            "contours_${"%.4f".format(lat)}_${"%.4f".format(lon)}_${boxSizeKm}km_z$zoomLevel.geojson"
-        val contourFile = getContourFile(lat, lon) //File(contourDir, fileName)
+        val contourFile = getContourFile(lat, lon)
 
         // 2. Return cached contours immediately if they already exist on disk
-        /*if (contourFile.exists()) {
-            return FeatureCollection.fromJson(contourFile.readText())
-        }*/
         if (contourFile.exists() && contourFile.length() > 100) {
             return FeatureCollection.fromJson(contourFile.readText())
         }
@@ -840,12 +984,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val minTileY = latToTileY(maxLat, zoomLevel)
         val maxTileY = latToTileY(minLat, zoomLevel)
 
+        val totalTiles = (maxTileX - minTileX + 1) * (maxTileY - minTileY + 1)
+        var completedTiles = 0
+
         val tileSize = 256
         val cols = (maxTileX - minTileX + 1) * tileSize
         val rows = (maxTileY - minTileY + 1) * tileSize
         val elevationGrid = FloatArray(cols * rows)
 
         val cacheDir = File(filesDir, "terrarium_tiles/$zoomLevel").apply { mkdirs() }
+
+        runOnUiThread {
+            downloadButton.isEnabled = false
+            downloadButton.text = getString(R.string.downloading_progress, completedTiles, totalTiles)
+        }
 
         for (ty in minTileY..maxTileY) {
             for (tx in minTileX..maxTileX) {
@@ -854,12 +1006,42 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     val host = "s3.amazonaws.com"
                     val bucketPath = "elevation-tiles-prod/terrarium"
                     val tileUrl = "https://$host/$bucketPath/$zoomLevel/$tx/$ty.png"
-                    URL(tileUrl).openStream().use { input ->
-                        FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                    try {
+                        URL(tileUrl).openStream().use { input ->
+                            FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                        }
+                    } catch (e: Exception) {
+                        if (tileFile.exists()) {
+                            tileFile.delete()
+                        }
+                        val errorMsg = e.localizedMessage ?: "Network error"
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                getString(R.string.tile_download_failed, errorMsg),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        throw e
                     }
                 }
 
-                val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath) ?: continue
+                val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath)
+                if (bitmap == null) {
+                    if (tileFile.exists()) {
+                        tileFile.delete()
+                    }
+                    val errorMsg = "Corrupted image file (${tx}_${ty}.png)"
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.tile_download_failed, errorMsg),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    throw IOException(errorMsg)
+                }
+
                 val pixels = IntArray(tileSize * tileSize)
                 bitmap.getPixels(pixels, 0, tileSize, 0, 0, tileSize, tileSize)
 
@@ -879,34 +1061,47 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         elevationGrid[gy * cols + gx] = elevation
                     }
                 }
+                bitmap.recycle()
+
+                completedTiles++
+                runOnUiThread {
+                    downloadButton.isEnabled = false
+                    downloadButton.text = getString(R.string.downloading_progress, completedTiles, totalTiles)
+                }
             }
         }
 
-        //val featureCollection: FeatureCollection = buildContoursFromGrid(elevationGrid, cols, rows)
-
         runOnUiThread {
-            downloadButton.text = getString(R.string.building_contours)
+            downloadButton.isEnabled = false
+            downloadButton.text = getString(R.string.calculating_contours_progress, 0)
         }
-        val contours = generateContourFeatures(
-            grid = elevationGrid,
-            cols = cols,
-            rows = rows,
-            minTileX = minTileX,
-            minTileY = minTileY,
-            zoom = zoomLevel,
-            intervalMeters = 20f,
-            majorIntervalMeters = 100f
-        )
+
+        val contours = withContext(Dispatchers.Default) {
+            generateContourFeatures(
+                grid = elevationGrid,
+                cols = cols,
+                rows = rows,
+                minTileX = minTileX,
+                minTileY = minTileY,
+                zoom = zoomLevel,
+                intervalMeters = 20f,
+                majorIntervalMeters = 100f,
+                onProgress = { progress ->
+                    runOnUiThread {
+                        downloadButton.isEnabled = false
+                        downloadButton.text = getString(R.string.calculating_contours_progress, progress)
+                    }
+                }
+            )
+        }
 
         if (contours.features()?.isNotEmpty() == true) {
-            //contourFile.writeText(contours.toJson())
             writeContoursToFile(contours, contourFile)
         }
 
-        // 3. Serialize the FeatureCollection to GeoJSON and save it to the file
-        contourFile.writeText(contours.toJson()) //featureCollection.toJson())
+        contourFile.writeText(contours.toJson())
 
-        return contours //featureCollection
+        return contours
     }
 
     private fun generateContourFeatures(
@@ -917,7 +1112,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         minTileY: Int,
         zoom: Int,
         intervalMeters: Float,
-        majorIntervalMeters: Float
+        majorIntervalMeters: Float,
+        onProgress: (Int) -> Unit = {}
     ): FeatureCollection {
         val features = mutableListOf<Feature>()
         val minEle = grid.minOrNull() ?: 0f
@@ -931,14 +1127,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val startLevel = ceil(minEle / effectiveInterval) * effectiveInterval
         val endLevel = floor(maxEle / effectiveInterval) * effectiveInterval
 
-        val step = 2
+        val totalSteps = if (endLevel >= startLevel) {
+            maxOf(1, ((endLevel - startLevel) / effectiveInterval).toInt() + 1)
+        } else {
+            1
+        }
+        var completedSteps = 0
 
-        //val startLevel = ceil(minEle / intervalMeters) * intervalMeters
-        //val endLevel = floor(maxEle / intervalMeters) * intervalMeters
+        onProgress(0)
+
+        val step = 2
 
         var level = startLevel
         while (level <= endLevel) {
-            //val isMajor = (level % majorIntervalMeters == 0f)
             val isMajor = (level % effectiveMajor == 0f)
             val levelLines = mutableListOf<LineString>()
 
@@ -976,40 +1177,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         pixelXToLon(minTileX * 256.0 + x, zoom),
                         pixelYToLat(minTileY * 256.0 + y + interp(v0, v3) * step, zoom)
                     )
-                    /*for (y in 0 until rows - 1) {
-                for (x in 0 until cols - 1) {
-                    val v0 = grid[y * cols + x]
-                    val v1 = grid[y * cols + (x + 1)]
-                    val v2 = grid[(y + 1) * cols + (x + 1)]
-                    val v3 = grid[(y + 1) * cols + x]
-
-                    var caseIndex = 0
-                    if (v0 >= level) caseIndex = caseIndex or 1
-                    if (v1 >= level) caseIndex = caseIndex or 2
-                    if (v2 >= level) caseIndex = caseIndex or 4
-                    if (v3 >= level) caseIndex = caseIndex or 8
-
-                    if (caseIndex == 0 || caseIndex == 15) continue
-
-                    fun interp(valA: Float, valB: Float): Float =
-                        if (abs(valB - valA) < 1e-5f) 0.5f else (level - valA) / (valB - valA)
-
-                    val top = Point.fromLngLat(
-                        pixelXToLon(minTileX * 256.0 + x + interp(v0, v1), zoom),
-                        pixelYToLat(minTileY * 256.0 + y, zoom)
-                    )
-                    val right = Point.fromLngLat(
-                        pixelXToLon(minTileX * 256.0 + x + 1, zoom),
-                        pixelYToLat(minTileY * 256.0 + y + interp(v1, v2), zoom)
-                    )
-                    val bottom = Point.fromLngLat(
-                        pixelXToLon(minTileX * 256.0 + x + interp(v3, v2), zoom),
-                        pixelYToLat(minTileY * 256.0 + y + 1, zoom)
-                    )
-                    val left = Point.fromLngLat(
-                        pixelXToLon(minTileX * 256.0 + x, zoom),
-                        pixelYToLat(minTileY * 256.0 + y + interp(v0, v3), zoom)
-                    )*/
 
                     val segments = when (caseIndex) {
                         1, 14 -> listOf(left to top)
@@ -1025,12 +1192,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                     for ((p1, p2) in segments) {
                         levelLines.add(LineString.fromLngLats(listOf(p1, p2)))
-
-                        /*val line = LineString.fromLngLats(listOf(p1, p2))
-                        val feature = Feature.fromGeometry(line)
-                        feature.addNumberProperty("ele", level.toInt())
-                        feature.addBooleanProperty("is_major", isMajor)
-                        features.add(feature)*/
                     }
                 }
             }
@@ -1040,8 +1201,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 feature.addBooleanProperty("is_major", isMajor)
                 features.add(feature)
             }
+            completedSteps++
+            val percent = ((completedSteps * 100) / totalSteps).coerceIn(0, 100)
+            onProgress(percent)
+
             level += effectiveInterval
-            //level += intervalMeters
         }
         return FeatureCollection.fromFeatures(features)
     }
@@ -1558,8 +1722,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun exportWaypointsToGpx() {
-        if (waypointFeatures.isEmpty()) {
-            Snackbar.make(mapView, "No waypoints to export", Snackbar.LENGTH_SHORT).show()
+        if (waypointFeatures.size < 2) {
+            Toast.makeText(
+                this,
+                getString(R.string.export_gpx_min_waypoints),
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
 
@@ -1970,50 +2138,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun enableLocationComponent(map: MapLibreMap, style: Style) {
-        val hasPermission = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
 
-        if (!hasPermission) return
 
-        val locationComponent = map.locationComponent
-        if (!locationComponent.isLocationComponentActivated) {
-            val activationOptions = LocationComponentActivationOptions
-                .builder(this, style)
-                .useDefaultLocationEngine(true)
-                .build()
-            locationComponent.activateLocationComponent(activationOptions)
-        }
-
-        locationComponent.isLocationComponentEnabled = true
-        locationComponent.cameraMode = CameraMode.NONE // Keeps free panning/zooming
-        locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
-
-        val request = LocationEngineRequest.Builder(2000L)
-            .setPriority(LocationEngineRequest.PRIORITY_HIGH_ACCURACY)
-            .setMaxWaitTime(4000L)
-            .build()
-        locationComponent.locationEngine?.requestLocationUpdates(request, hudLocationCallback, Looper.getMainLooper())
-    }
-
-    private fun buildContoursAround(lat: Double, lon: Double): FeatureCollection {
+    private suspend fun buildContoursAround(lat: Double, lon: Double): FeatureCollection {
         val halfKm = boxSizeKm / 2.0
         val latDelta = halfKm / 111.32
-        val lonDelta = halfKm / (111.32 * cos(Math.toRadians(lat))) //centerLat)))
+        val lonDelta = halfKm / (111.32 * cos(Math.toRadians(lat)))
 
-        val minLat = lat - latDelta //centerLat - latDelta
-        val maxLat = lat + latDelta //centerLat + latDelta
-        val minLon = lon - lonDelta //centerLon - lonDelta
-        val maxLon = lon + lonDelta //centerLon + lonDelta
+        val minLat = lat - latDelta
+        val maxLat = lat + latDelta
+        val minLon = lon - lonDelta
+        val maxLon = lon + lonDelta
 
         val minTileX = lonToTileX(minLon, zoomLevel)
         val maxTileX = lonToTileX(maxLon, zoomLevel)
         val minTileY = latToTileY(maxLat, zoomLevel)
         val maxTileY = latToTileY(minLat, zoomLevel)
+
+        val totalTiles = (maxTileX - minTileX + 1) * (maxTileY - minTileY + 1)
+        var completedTiles = 0
 
         val tileSize = 256
         val cols = (maxTileX - minTileX + 1) * tileSize
@@ -2022,6 +2165,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         val cacheDir = File(filesDir, "terrarium_tiles/$zoomLevel").apply { mkdirs() }
 
+        runOnUiThread {
+            downloadButton.isEnabled = false
+            downloadButton.text = getString(R.string.downloading_progress, completedTiles, totalTiles)
+        }
+
         for (ty in minTileY..maxTileY) {
             for (tx in minTileX..maxTileX) {
                 val tileFile = File(cacheDir, "${tx}_${ty}.png")
@@ -2029,12 +2177,42 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     val host = "s3.amazonaws.com"
                     val bucketPath = "elevation-tiles-prod/terrarium"
                     val tileUrl = "https://$host/$bucketPath/$zoomLevel/$tx/$ty.png"
-                    URL(tileUrl).openStream().use { input ->
-                        FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                    try {
+                        URL(tileUrl).openStream().use { input ->
+                            FileOutputStream(tileFile).use { output -> input.copyTo(output) }
+                        }
+                    } catch (e: Exception) {
+                        if (tileFile.exists()) {
+                            tileFile.delete()
+                        }
+                        val errorMsg = e.localizedMessage ?: "Network error"
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                getString(R.string.tile_download_failed, errorMsg),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        throw e
                     }
                 }
 
-                val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath) ?: continue
+                val bitmap = BitmapFactory.decodeFile(tileFile.absolutePath)
+                if (bitmap == null) {
+                    if (tileFile.exists()) {
+                        tileFile.delete()
+                    }
+                    val errorMsg = "Corrupted image file (${tx}_${ty}.png)"
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            getString(R.string.tile_download_failed, errorMsg),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    throw IOException(errorMsg)
+                }
+
                 val pixels = IntArray(tileSize * tileSize)
                 bitmap.getPixels(pixels, 0, tileSize, 0, 0, tileSize, tileSize)
 
@@ -2055,19 +2233,38 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     }
                 }
                 bitmap.recycle()
+
+                completedTiles++
+                runOnUiThread {
+                    downloadButton.isEnabled = false
+                    downloadButton.text = getString(R.string.downloading_progress, completedTiles, totalTiles)
+                }
             }
         }
 
-        return generateContourFeatures(
-            grid = elevationGrid,
-            cols = cols,
-            rows = rows,
-            minTileX = minTileX,
-            minTileY = minTileY,
-            zoom = zoomLevel,
-            intervalMeters = 50f,
-            majorIntervalMeters = 250f
-        )
+        runOnUiThread {
+            downloadButton.isEnabled = false
+            downloadButton.text = getString(R.string.calculating_contours_progress, 0)
+        }
+
+        return withContext(Dispatchers.Default) {
+            generateContourFeatures(
+                grid = elevationGrid,
+                cols = cols,
+                rows = rows,
+                minTileX = minTileX,
+                minTileY = minTileY,
+                zoom = zoomLevel,
+                intervalMeters = 50f,
+                majorIntervalMeters = 250f,
+                onProgress = { progress ->
+                    runOnUiThread {
+                        downloadButton.isEnabled = false
+                        downloadButton.text = getString(R.string.calculating_contours_progress, progress)
+                    }
+                }
+            )
+        }
     }
 
     private fun generateContourFeatures(
@@ -2078,7 +2275,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         minTileY: Int,
         zoom: Int,
         intervalMeters: Float,
-        majorIntervalMeters: Float
+        majorIntervalMeters: Float,
+        onProgress: (Int) -> Unit = {}
     ): FeatureCollection {
         val features = mutableListOf<Feature>()
         val minEle = grid.minOrNull() ?: 0f
@@ -2092,12 +2290,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val startLevel = ceil(minEle / effectiveInterval) * effectiveInterval
         val endLevel = floor(maxEle / effectiveInterval) * effectiveInterval
 
-        //val startLevel = ceil(minEle / intervalMeters) * intervalMeters
-        //val endLevel = floor(maxEle / intervalMeters) * intervalMeters
+        val totalSteps = if (endLevel >= startLevel) {
+            maxOf(1, ((endLevel - startLevel) / effectiveInterval).toInt() + 1)
+        } else {
+            1
+        }
+        var completedSteps = 0
+
+        onProgress(0)
 
         var level = startLevel
         while (level <= endLevel) {
-            //val isMajor = (level % majorIntervalMeters == 0f)
             val isMajor = (level % effectiveMajor == 0f)
             val levelLines = mutableListOf<LineString>()
 
@@ -2150,12 +2353,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
                     for ((p1, p2) in segments) {
                         levelLines.add(LineString.fromLngLats(listOf(p1, p2)))
-
-                        /*val line = LineString.fromLngLats(listOf(p1, p2))
-                        val feature = Feature.fromGeometry(line)
-                        feature.addNumberProperty("ele", level.toInt())
-                        feature.addBooleanProperty("is_major", isMajor)
-                        features.add(feature)*/
                     }
                 }
             }
@@ -2165,8 +2362,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 feature.addBooleanProperty("is_major", isMajor)
                 features.add(feature)
             }
+            completedSteps++
+            val percent = ((completedSteps * 100) / totalSteps).coerceIn(0, 100)
+            onProgress(percent)
+
             level += effectiveInterval
-            //level += intervalMeters
         }
         return FeatureCollection.fromFeatures(features)
     }

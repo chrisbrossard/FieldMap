@@ -2,8 +2,14 @@
     <string name="app_name">Field Map</string>
     <string name="download_terrain">Download Terrain</string>
     <string name="downloading">Downloading…</string>
+    <string name="downloading_progress">Downloading %1$d/%2$d...</string>
     <string name="downloaded">Downloaded</string>
     <string name="retry">Retry</string>
     <string name="building_contours">Building contours…</string>
+    <string name="calculating_contours">Calculating contours...</string>
+    <string name="calculating_contours_progress">Calculating contours %1$d%%...</string>
+    <string name="tile_download_failed">Failed to download tile: %1$s</string>
+    <string name="export_gpx_min_waypoints">Add at least 2 waypoints to export a route</string>
     <string name="compass">🧭</string>
+    <string name="export_gpx">Export GPX</string>
 </resources>
