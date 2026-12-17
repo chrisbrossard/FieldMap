@@ -49,9 +49,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URL
 import android.widget.Toast
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Handler
 import android.os.Looper
 import org.maplibre.android.location.engine.LocationEngineRequest
 import kotlin.math.PI
@@ -113,7 +115,7 @@ import androidx.core.graphics.createBitmap
 
 class MainActivity : ComponentActivity(), SensorEventListener {
 
-    private lateinit var loadedStyle: Style
+     private lateinit var loadedStyle: Style
 
     val rotationMatrix = FloatArray(9)
     val inclinationMatrix = FloatArray(9)
@@ -165,6 +167,111 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         override fun onProviderDisabled(provider: String) {}
     }
 
+    private lateinit var gpsStatusPill: TextView
+    private var isGnssCallbackRegistered = false
+
+    private enum class GpsStatusState {
+        OFF, SEARCHING, LOCKED
+    }
+
+    private val gnssStatusCallback = object : GnssStatus.Callback() {
+        override fun onStarted() {
+            super.onStarted()
+            runOnUiThread {
+                updateGpsPill(GpsStatusState.SEARCHING, 0)
+            }
+        }
+
+        override fun onStopped() {
+            super.onStopped()
+            runOnUiThread {
+                updateGpsPill(GpsStatusState.OFF, 0)
+            }
+        }
+
+        override fun onFirstFix(ttffMillis: Int) {
+            super.onFirstFix(ttffMillis)
+        }
+
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            super.onSatelliteStatusChanged(status)
+            var usedCount = 0
+            val count = status.satelliteCount
+            for (i in 0 until count) {
+                if (status.usedInFix(i)) {
+                    usedCount++
+                }
+            }
+            runOnUiThread {
+                if (usedCount > 0) {
+                    updateGpsPill(GpsStatusState.LOCKED, usedCount)
+                } else {
+                    updateGpsPill(GpsStatusState.SEARCHING, 0)
+                }
+            }
+        }
+    }
+
+    private fun updateGpsPill(state: GpsStatusState, satCount: Int) {
+        if (!::gpsStatusPill.isInitialized) return
+        when (state) {
+            GpsStatusState.OFF -> {
+                gpsStatusPill.text = "⚪ GPS: Off"
+                gpsStatusPill.setTextColor("#9CA3AF".toColorInt())
+            }
+            GpsStatusState.SEARCHING -> {
+                gpsStatusPill.text = "🟡 GPS: Searching"
+                gpsStatusPill.setTextColor("#F59E0B".toColorInt())
+            }
+            GpsStatusState.LOCKED -> {
+                gpsStatusPill.text = "🟢 GPS: Locked ($satCount sats)"
+                gpsStatusPill.setTextColor("#10B981".toColorInt())
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerGnssCallback() {
+        if (isGnssCallbackRegistered) return
+
+        val hasFinePermission = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasFinePermission) return
+
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        try {
+            val registered = locationManager.registerGnssStatusCallback(
+                gnssStatusCallback,
+                Handler(Looper.getMainLooper())
+            )
+            if (registered) {
+                isGnssCallbackRegistered = true
+                if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    updateGpsPill(GpsStatusState.SEARCHING, 0)
+                } else {
+                    updateGpsPill(GpsStatusState.OFF, 0)
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("GnssStatus", "Failed to register GNSS callback", e)
+        }
+    }
+
+    private fun unregisterGnssCallback() {
+        if (!isGnssCallbackRegistered) return
+        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        try {
+            locationManager?.unregisterGnssStatusCallback(gnssStatusCallback)
+        } catch (e: Exception) {
+            android.util.Log.e("GnssStatus", "Failed to unregister GNSS callback", e)
+        } finally {
+            isGnssCallbackRegistered = false
+            updateGpsPill(GpsStatusState.OFF, 0)
+        }
+    }
+
     private var isMapInitialized = false
 
     private val locationPermissionLauncher = registerForActivityResult(
@@ -185,6 +292,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 enableLocationComponent(map, loadedStyle)
             }
             moveToCurrentLocation()
+            registerGnssCallback()
         } else {
             AlertDialog.Builder(this)
                 .setTitle("Location Permission Required")
@@ -231,6 +339,36 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         val rootLayout = FrameLayout(this)
         rootLayout.addView(mapView)
+
+        gpsStatusPill = TextView(this).apply {
+            text = "⚪ GPS: Off"
+            setTextColor("#9CA3AF".toColorInt())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(
+                (12 * resources.displayMetrics.density).toInt(),
+                (6 * resources.displayMetrics.density).toInt(),
+                (12 * resources.displayMetrics.density).toInt(),
+                (6 * resources.displayMetrics.density).toInt()
+            )
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor("#D91E293B".toColorInt())
+                cornerRadius = 16 * resources.displayMetrics.density
+            }
+        }
+        val pillParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            setMargins(
+                (16 * resources.displayMetrics.density).toInt(),
+                (8 * resources.displayMetrics.density).toInt(),
+                0,
+                0
+            )
+        }
+        rootLayout.addView(gpsStatusPill, pillParams)
 
         val exportGpxButton = Button(this).apply {
             text = "Export GPX" //context.getString(R.string.export_gpx)
@@ -482,6 +620,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onStart() {
         super.onStart()
         mapView.onStart()
+        registerGnssCallback()
     }
 
     override fun onResume() {
@@ -500,6 +639,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             )
         }
         startGpsUpdates()
+        registerGnssCallback()
     }
 
     override fun onPause() {
@@ -507,11 +647,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         mapView.onPause()
         sensorManager.unregisterListener(this@MainActivity)
         stopGpsUpdates()
+        unregisterGnssCallback()
     }
 
     override fun onStop() {
         super.onStop()
         stopGpsUpdates()
+        unregisterGnssCallback()
         mapView.onStop()
     }
 
@@ -959,6 +1101,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         locationComponent.renderMode = RenderMode.COMPASS // Blue dot + directional cone
 
         startGpsUpdates()
+        registerGnssCallback()
     }
 
     private suspend fun downloadTerrainAndBuildContours(lat: Double, lon: Double): FeatureCollection {
